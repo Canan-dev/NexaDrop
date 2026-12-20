@@ -2,12 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Settings,
   Download,
-  Upload,
-  FolderUp,
   Check,
-  X,
-  Radar,
-  Wifi
+  X
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -21,6 +17,7 @@ import type {
 import {
   loadHistory,
   loadPersistedProfile,
+  loadProfileSyncFromLocalStorage,
   loadSettings,
   persistProfile,
   saveHistory,
@@ -37,15 +34,53 @@ import { SettingsDrawer } from './components/SettingsDrawer';
 const RING_RADIUS = 46;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
 
+// Immediate top-level WebSocket initialization (<200ms discovery on page open)
+const getWsUrl = () => {
+  const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${wsProto}//${window.location.host}/ws`;
+};
+
+let initialProfile: UserProfile | null = null;
+let bootstrapWs: WebSocket | null = null;
+let bootstrapPeers: PeerInfo[] | null = null;
+
+try {
+  if (typeof window !== 'undefined') {
+    initialProfile = loadProfileSyncFromLocalStorage();
+    const isElectronBoot = Boolean(window.nexaElectron?.isElectron);
+    bootstrapWs = new WebSocket(getWsUrl());
+    bootstrapWs.onopen = () => {
+      const savedProfile = loadProfileSyncFromLocalStorage();
+      bootstrapWs?.send(
+        JSON.stringify({
+          type: 'join',
+          info: {
+            ...savedProfile,
+            tcpPort: isElectronBoot ? 55443 : null,
+            localIps: []
+          }
+        })
+      );
+    };
+    bootstrapWs.onmessage = (event) => {
+      try {
+        const msg = JSON.parse(event.data);
+        if ((msg.type === 'peers' || msg.type === 'peers:update' || msg.type === 'peer:registered') && Array.isArray(msg.peers)) {
+          bootstrapPeers = msg.peers;
+        }
+      } catch {}
+    };
+  }
+} catch {}
+
 export const App: React.FC = () => {
   const isElectron = Boolean(window.nexaElectron?.isElectron);
 
-  const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [profile, setProfile] = useState<UserProfile>(() => initialProfile || loadProfileSyncFromLocalStorage());
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
-  const [history, setHistory] = useState<TransferHistoryItem[]>(() => loadHistory());
-  const [peers, setPeers] = useState<PeerInfo[]>([]);
-  const [connected, setConnected] = useState(false);
-  const [serverUrl, setServerUrl] = useState(window.location.origin);
+  const [, setHistory] = useState<TransferHistoryItem[]>(() => loadHistory());
+  const [peers, setPeers] = useState<PeerInfo[]>(() => bootstrapPeers || []);
+  const [connected, setConnected] = useState(() => bootstrapWs?.readyState === WebSocket.OPEN);
   const [downloadDir, setDownloadDir] = useState('Downloads folder');
   const [localIps, setLocalIps] = useState<string[]>([]);
   const [tcpPort, setTcpPort] = useState<number>(55443);
@@ -75,9 +110,11 @@ export const App: React.FC = () => {
 
   // Mutable refs for event callbacks
   const wsRef = useRef<WebSocket | null>(null);
-  const profileRef = useRef<UserProfile | null>(null);
+  const profileRef = useRef<UserProfile>(profile);
   const settingsRef = useRef<AppSettings>(settings);
-  const peersRef = useRef<PeerInfo[]>([]);
+  const peersRef = useRef<PeerInfo[]>(peers);
+  const tcpPortRef = useRef<number>(tcpPort);
+  const localIpsRef = useRef<string[]>(localIps);
   const pendingOutgoingFilesRef = useRef<Map<string, { targetId: string; webFiles?: File[]; electronFiles?: FileMeta[] }>>(new Map());
   const offerToPeerRef = useRef<Map<string, { peerId: string; direction: 'send' | 'receive'; meta?: TransferOffer }>>(new Map());
   const acceptedOfferMetaRef = useRef<Map<string, TransferOffer>>(new Map());
@@ -89,6 +126,8 @@ export const App: React.FC = () => {
   profileRef.current = profile;
   settingsRef.current = settings;
   peersRef.current = peers;
+  tcpPortRef.current = tcpPort;
+  localIpsRef.current = localIps;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -382,32 +421,47 @@ export const App: React.FC = () => {
     [appendHistory, isElectron, sendWs]
   );
 
-  // Load persisted profile & system info on startup
+  // Hydrate full profile (IndexedDB / Electron userData) & system info in background
+  // without blocking initial WebSocket discovery
   useEffect(() => {
     (async () => {
       const loaded = await loadPersistedProfile();
+      const prev = profileRef.current;
+      const changed =
+        loaded.id !== prev.id ||
+        loaded.name !== prev.name ||
+        loaded.phone !== prev.phone ||
+        loaded.photo !== prev.photo;
+
+      profileRef.current = loaded;
       setProfile(loaded);
+
+      let nextTcpPort = tcpPortRef.current;
+      let nextLocalIps = localIpsRef.current;
 
       if (window.nexaElectron) {
         try {
           const sys = await window.nexaElectron.getSystemInfo();
-          setServerUrl(sys.primaryUrl);
           setDownloadDir(sys.downloadDir);
-          setLocalIps(sys.localIps || []);
-          setTcpPort(sys.tcpPort || 55443);
-        } catch {}
-      } else {
-        try {
-          const res = await fetch('/api/info');
-          if (res.ok) {
-            const info = await res.json();
-            setServerUrl(info.primaryUrl || window.location.origin);
-            setTcpPort(info.tcpPort || 55443);
-          }
+          nextLocalIps = sys.localIps || [];
+          nextTcpPort = sys.tcpPort || 55443;
+          setLocalIps(nextLocalIps);
+          setTcpPort(nextTcpPort);
         } catch {}
       }
+
+      if (changed || (isElectron && nextLocalIps.length > 0)) {
+        sendWs({
+          type: 'peer:update',
+          profile: {
+            ...loaded,
+            tcpPort: isElectron ? nextTcpPort : null,
+            localIps: isElectron ? nextLocalIps : []
+          }
+        });
+      }
     })();
-  }, [showToast]);
+  }, [isElectron, sendWs]);
 
   // PWA install prompt listener
   useEffect(() => {
@@ -419,32 +473,34 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('beforeinstallprompt', handler);
   }, []);
 
-  // Connect WebSocket signaling radar once profile is ready
+  // Attach handlers to bootstrap WebSocket immediately (or open a new one) for <200ms discovery
   useEffect(() => {
-    if (!profile) return;
-
     let closedByUs = false;
     let reconnectTimer: number | null = null;
 
-    const connect = () => {
-      const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsUrl = `${wsProto}//${window.location.host}/ws`;
-      const ws = new WebSocket(wsUrl);
+    const sendJoin = (ws: WebSocket) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const savedProfile = loadProfileSyncFromLocalStorage();
+      const cur = {
+        ...savedProfile,
+        ...profileRef.current,
+        tcpPort: isElectron ? tcpPortRef.current : null,
+        localIps: isElectron ? localIpsRef.current : []
+      };
+      ws.send(JSON.stringify({ type: 'join', info: cur }));
+    };
+
+    const bindSocket = (ws: WebSocket) => {
       wsRef.current = ws;
+
+      if (ws.readyState === WebSocket.OPEN) {
+        setConnected(true);
+        if (bootstrapPeers) setPeers(bootstrapPeers);
+      }
 
       ws.onopen = () => {
         setConnected(true);
-        const cur = profileRef.current!;
-        ws.send(
-          JSON.stringify({
-            type: 'peer:announce',
-            profile: {
-              ...cur,
-              tcpPort: isElectron ? tcpPort : null,
-              localIps: isElectron ? localIps : []
-            }
-          })
-        );
+        sendJoin(ws);
       };
 
       ws.onmessage = async (event) => {
@@ -456,6 +512,7 @@ export const App: React.FC = () => {
         }
 
         switch (msg.type) {
+          case 'peers':
           case 'peer:registered':
           case 'peers:update': {
             if (Array.isArray(msg.peers)) setPeers(msg.peers);
@@ -588,42 +645,47 @@ export const App: React.FC = () => {
       ws.onclose = () => {
         setConnected(false);
         if (!closedByUs) {
-          reconnectTimer = window.setTimeout(connect, 2200);
+          reconnectTimer = window.setTimeout(connect, 1800);
         }
       };
     };
 
-    connect();
+    const connect = () => {
+      const ws = new WebSocket(getWsUrl());
+      bindSocket(ws);
+    };
 
-    const handleVisibilityChange = () => {
-      if (document.visibilityState !== 'visible') return;
+    if (bootstrapWs && (bootstrapWs.readyState === WebSocket.OPEN || bootstrapWs.readyState === WebSocket.CONNECTING)) {
+      const reused = bootstrapWs;
+      bootstrapWs = null;
+      bindSocket(reused);
+    } else {
+      bootstrapWs = null;
+      connect();
+    }
+
+    const handleResume = () => {
+      if (document.visibilityState && document.visibilityState !== 'visible') return;
       const ws = wsRef.current;
       if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
         if (reconnectTimer) window.clearTimeout(reconnectTimer);
         connect();
-      } else if (ws.readyState === WebSocket.OPEN && profileRef.current) {
-        ws.send(
-          JSON.stringify({
-            type: 'peer:announce',
-            profile: {
-              ...profileRef.current,
-              tcpPort: isElectron ? tcpPort : null,
-              localIps: isElectron ? localIps : []
-            }
-          })
-        );
+      } else if (ws.readyState === WebSocket.OPEN) {
+        sendJoin(ws);
       }
     };
 
-    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleResume);
+    document.addEventListener('visibilitychange', handleResume);
     return () => {
       closedByUs = true;
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleResume);
+      document.removeEventListener('visibilitychange', handleResume);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [Boolean(profile), isElectron, tcpPort, localIps.join(',')]);
+  }, []);
 
   // Save profile edits synchronously to localStorage + UI, broadcast immediately, then persist to IndexedDB/Electron
   const handleSaveProfile = (updated: UserProfile) => {
@@ -724,32 +786,6 @@ export const App: React.FC = () => {
     fileInputRef.current?.click();
   };
 
-  const handleQuickSendFiles = async () => {
-    if (peers.length === 0) {
-      showToast('Open NexaDrop on another device first to send');
-      return;
-    }
-    const target = peers[0];
-    await handlePeerClick(target);
-  };
-
-  const handleQuickSendFolder = async () => {
-    if (peers.length === 0) {
-      showToast('Open NexaDrop on another device first to send');
-      return;
-    }
-    const target = peers[0];
-    if (window.nexaElectron && target.deviceType === 'desktop') {
-      const picked = await window.nexaElectron.pickFolder();
-      if (picked.length > 0) {
-        await sendOfferToPeer(target.id, { electronFiles: picked });
-      }
-      return;
-    }
-    filePickerTargetRef.current = target.id;
-    folderInputRef.current?.click();
-  };
-
   const handleCancelActive = () => {
     if (!activeBanner) return;
     webrtcRef.current?.cancel(activeBanner.offerId);
@@ -779,8 +815,8 @@ export const App: React.FC = () => {
   };
 
   const peerListLabel = useMemo(() => {
-    if (peers.length === 0) return 'Searching for nearby NexaDrop devices…';
-    return `${peers.length} nearby ${peers.length === 1 ? 'device' : 'devices'} · Tap or drag files onto an avatar`;
+    if (peers.length === 0) return 'Looking for nearby devices…';
+    return `${peers.length} nearby ${peers.length === 1 ? 'device' : 'devices'} · Tap an avatar to send`;
   }, [peers.length]);
 
   return (
@@ -848,33 +884,7 @@ export const App: React.FC = () => {
         <section className="peers-zone">
           <div className="glass-panel radar-hint">{peerListLabel}</div>
 
-          {peers.length === 0 ? (
-            <div className="glass-panel empty-radar">
-              <div
-                style={{
-                  width: 56,
-                  height: 56,
-                  borderRadius: '50%',
-                  background: 'linear-gradient(135deg, rgba(10,132,255,0.28), rgba(94,92,230,0.28))',
-                  border: '1px solid rgba(255,255,255,0.22)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center'
-                }}
-              >
-                <Radar size={28} color="#8cc5ff" />
-              </div>
-              <h2>Ready to Drop</h2>
-              <p>
-                Open <strong>NexaDrop</strong> on another PC or scan the QR code in{' '}
-                <strong>Settings</strong> from your phone in Google Chrome. Devices appear here
-                instantly with their photo, name & phone number.
-              </p>
-              <button className="glass-btn primary" onClick={() => setShowSettings(true)}>
-                <Wifi size={15} /> Show QR & Network Link
-              </button>
-            </div>
-          ) : (
+          {peers.length > 0 && (
             <div className="peers-grid">
               {peers.map((peer) => {
                 const tx = peerTransfers[peer.id];
@@ -969,39 +979,26 @@ export const App: React.FC = () => {
           )}
         </section>
 
-        {/* Bottom Center User Badge & Quick Drop Buttons */}
+        {/* Bottom Center "My Device" Profile Pill */}
         <footer className="self-badge-dock">
-          {peers.length > 0 && (
-            <div className="quick-drop-bar">
-              <button className="glass-pill icon-btn" onClick={handleQuickSendFiles}>
-                <Upload size={14} /> Send Files
-              </button>
-              <button className="glass-pill icon-btn" onClick={handleQuickSendFolder}>
-                <FolderUp size={14} /> Send Folder
-              </button>
+          <button
+            className="glass-panel self-badge"
+            onClick={() => setShowProfileEditor(true)}
+            title="Tap to edit your Name, Phone Number & Profile Photo"
+          >
+            <Avatar
+              name={profile.name}
+              photo={profile.photo}
+              seed={profile.id}
+              size={52}
+              deviceType={profile.deviceType}
+            />
+            <div className="self-meta">
+              <strong>{profile.name}</strong>
+              <span>{profile.phone || 'Tap to add phone & photo'}</span>
             </div>
-          )}
-
-          {profile && (
-            <button
-              className="glass-panel self-badge"
-              onClick={() => setShowProfileEditor(true)}
-              title="Tap to edit your Name, Phone Number & Profile Photo"
-            >
-              <Avatar
-                name={profile.name}
-                photo={profile.photo}
-                seed={profile.id}
-                size={52}
-                deviceType={profile.deviceType}
-              />
-              <div className="self-meta">
-                <strong>{profile.name}</strong>
-                <span>{profile.phone || 'Tap to add phone & photo'}</span>
-              </div>
-              <span className="self-edit-chip">Edit</span>
-            </button>
-          )}
+            <span className="self-edit-chip">Edit</span>
+          </button>
         </footer>
       </main>
 
@@ -1091,8 +1088,6 @@ export const App: React.FC = () => {
           onChangeSettings={handleChangeSettings}
           downloadDir={downloadDir}
           onChooseDownloadDir={handleChooseDownloadDir}
-          primaryUrl={serverUrl}
-          history={history}
           onClose={() => setShowSettings(false)}
           canInstallPwa={Boolean(deferredInstallPrompt)}
           onInstallPwa={handleInstallPwa}

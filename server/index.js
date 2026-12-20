@@ -109,6 +109,10 @@ export function startServer(options = {}) {
     });
   });
 
+  app.get('/health', (req, res) => {
+    res.status(200).json({ status: 'ok', uptime: process.uptime() });
+  });
+
   app.get('/api/health', (req, res) => {
     res.json({ ok: true, uptime: process.uptime(), peers: peers.size });
   });
@@ -159,13 +163,15 @@ export function startServer(options = {}) {
     return list;
   }
 
-  function broadcastPeers(room = 'lan-default') {
+  function broadcastPeers(room = 'lan-default', excludeId = null) {
     for (const [id, peer] of peers.entries()) {
       if (peer.room !== room) continue;
+      if (excludeId && id === excludeId) continue;
+      const peerList = buildPeerList(id, room);
       sendJson(peer.ws, {
-        type: 'peers:update',
+        type: 'peers',
         room,
-        peers: buildPeerList(id, room)
+        peers: peerList
       });
     }
   }
@@ -191,8 +197,9 @@ export function startServer(options = {}) {
       if (!msg || typeof msg.type !== 'string') return;
 
       switch (msg.type) {
+        case 'join':
         case 'peer:announce': {
-          const profile = sanitizeProfile(msg.profile || {});
+          const profile = sanitizeProfile(msg.info || msg.profile || {});
           currentPeerId = profile.id;
           // If reconnecting with same peer id, clean old socket quietly
           const existing = peers.get(currentPeerId);
@@ -208,18 +215,15 @@ export function startServer(options = {}) {
             remoteIp,
             connectedAt: existing?.connectedAt || Date.now()
           });
-          sendJson(ws, {
-            type: 'peer:registered',
-            peerId: currentPeerId,
-            room,
-            peers: buildPeerList(currentPeerId, room),
-            serverInfo: {
-              port: actualPort,
-              tcpPort,
-              addresses: getLocalAddresses()
-            }
-          });
-          broadcastPeers(room);
+          // Reply immediately with the current room's peer list
+          ws.send(
+            JSON.stringify({
+              type: 'peers',
+              peers: buildPeerList(currentPeerId, room)
+            })
+          );
+          // Broadcast to all other peers in the same millisecond
+          broadcastPeers(room, currentPeerId);
           break;
         }
 

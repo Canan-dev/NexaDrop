@@ -110,6 +110,35 @@ export function saveProfileSyncToLocalStorage(profile: UserProfile): void {
 }
 
 /**
+ * Synchronous read from localStorage so initial WebSocket discovery sends
+ * name, phone, and photo in 0ms with zero async IndexedDB delay.
+ */
+export function loadProfileSyncFromLocalStorage(): UserProfile {
+  let saved: Partial<UserProfile> | null = null;
+  try {
+    const raw = localStorage.getItem(LS_PROFILE_KEY);
+    if (raw) saved = JSON.parse(raw);
+  } catch {}
+
+  const defaults = createDefaultProfile();
+  const merged: UserProfile = {
+    id: saved?.id || defaults.id,
+    name: saved?.name?.trim() || defaults.name,
+    phone: saved?.phone?.trim() || '',
+    photo: saved?.photo || '',
+    deviceName: saved?.deviceName || defaults.deviceName,
+    deviceType: window.nexaElectron ? 'desktop' : 'web',
+    platform: defaults.platform,
+    syncedDeviceIds: Array.isArray(saved?.syncedDeviceIds) ? saved!.syncedDeviceIds : []
+  };
+
+  if (!saved?.id) {
+    saveProfileSyncToLocalStorage(merged);
+  }
+  return merged;
+}
+
+/**
  * Loads the persisted profile across Electron userData, localStorage (fast synchronous),
  * and IndexedDB (reliable blob fallback).
  */

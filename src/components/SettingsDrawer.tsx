@@ -1,28 +1,19 @@
 import React, { useEffect, useState } from 'react';
-import QRCode from 'qrcode';
 import {
   X,
   Shield,
   FolderOpen,
-  Wifi,
   Bluetooth,
   Download,
-  Copy,
-  Check,
-  History,
-  Flame,
-  ExternalLink
+  Flame
 } from 'lucide-react';
-import type { AppSettings, TransferHistoryItem } from '../types';
-import { formatBytes } from '../lib/format';
+import type { AppSettings } from '../types';
 
 interface SettingsDrawerProps {
   settings: AppSettings;
   onChangeSettings: (next: AppSettings) => void;
   downloadDir: string;
   onChooseDownloadDir: () => void;
-  primaryUrl: string;
-  history: TransferHistoryItem[];
   onClose: () => void;
   canInstallPwa: boolean;
   onInstallPwa: () => void;
@@ -33,15 +24,11 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onChangeSettings,
   downloadDir,
   onChooseDownloadDir,
-  primaryUrl,
-  history,
   onClose,
   canInstallPwa,
   onInstallPwa
 }) => {
   const isElectron = Boolean(window.nexaElectron?.isElectron);
-  const [qrUrl, setQrUrl] = useState('');
-  const [copied, setCopied] = useState(false);
 
   // Native Electron statuses
   const [fwStatus, setFwStatus] = useState<any>(null);
@@ -51,28 +38,12 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   const [busyAction, setBusyAction] = useState('');
 
   useEffect(() => {
-    if (primaryUrl) {
-      QRCode.toDataURL(primaryUrl, { width: 164, margin: 1 })
-        .then(setQrUrl)
-        .catch(() => {});
-    }
-  }, [primaryUrl]);
-
-  useEffect(() => {
     if (!isElectron) return;
     window.nexaElectron?.checkFirewall().then(setFwStatus).catch(() => {});
     window.nexaElectron?.getHotspotStatus().then(setHotspotStatus).catch(() => {});
     window.nexaElectron?.getBleStatus().then(setBleStatus).catch(() => {});
     window.nexaElectron?.getTcpStatus().then(setTcpStatus).catch(() => {});
   }, [isElectron]);
-
-  const handleCopyUrl = async () => {
-    try {
-      await navigator.clipboard.writeText(primaryUrl);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
-    } catch {}
-  };
 
   const handleAddFirewall = async () => {
     if (!window.nexaElectron) return;
@@ -152,29 +123,6 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
               Choose Custom Folder…
             </button>
           )}
-        </div>
-
-        {/* Share NexaDrop Web App / QR Pairing */}
-        <div className="setting-card">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, color: '#c7c6ff' }}>
-            <Wifi size={14} /> OPEN IN CHROME / PHONE PAIRING
-          </div>
-          <p style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-            Scan this QR code or open the link in Google Chrome on any phone or PC on the same network — zero install required.
-          </p>
-          {qrUrl && (
-            <div style={{ display: 'flex', justifyContent: 'center', padding: '4px 0' }}>
-              <div className="qr-frame" style={{ padding: 8 }}>
-                <img src={qrUrl} alt="Open NexaDrop QR" width={148} height={148} />
-              </div>
-            </div>
-          )}
-          <div style={{ display: 'flex', gap: 8 }}>
-            <input className="glass-input" value={primaryUrl} readOnly style={{ fontSize: 12, padding: '8px 10px' }} />
-            <button className="glass-btn" onClick={handleCopyUrl} style={{ padding: '8px 12px' }} title="Copy URL">
-              {copied ? <Check size={15} color="#70f092" /> : <Copy size={15} />}
-            </button>
-          </div>
           {canInstallPwa && (
             <button className="glass-btn primary" onClick={onInstallPwa}>
               <Download size={15} /> Install NexaDrop PWA
@@ -243,53 +191,6 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
             </div>
           </div>
         )}
-
-        {/* History */}
-        <div className="setting-card">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, color: 'var(--text-secondary)' }}>
-            <History size={14} /> RECENT DROPS
-          </div>
-          {history.length === 0 ? (
-            <p style={{ fontSize: 12, color: 'var(--text-tertiary)' }}>No transfers yet this session.</p>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {history.slice(0, 8).map((item) => (
-                <div
-                  key={item.id}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    fontSize: 12,
-                    padding: '6px 0',
-                    borderBottom: '1px solid rgba(255,255,255,0.06)'
-                  }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontWeight: 600, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {item.direction === 'send' ? '↑' : '↓'} {item.firstFileName}
-                      {item.fileCount > 1 ? ` +${item.fileCount - 1}` : ''}
-                    </div>
-                    <div style={{ color: 'var(--text-tertiary)', fontSize: 11 }}>
-                      {item.peerName} · {formatBytes(item.totalSize)} · {item.status} ({item.mode.toUpperCase()})
-                    </div>
-                  </div>
-                  {item.savedPath && isElectron && (
-                    <button
-                      className="close-circle"
-                      style={{ width: 28, height: 28 }}
-                      title="Show in Folder"
-                      onClick={() => window.nexaElectron?.showItemInFolder(item.savedPath!)}
-                    >
-                      <ExternalLink size={12} />
-                    </button>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
       </aside>
     </div>
   );
