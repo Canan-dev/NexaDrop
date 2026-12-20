@@ -151,14 +151,16 @@ export const App: React.FC = () => {
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const currentVersionRef = useRef<string | null>(bootstrapVersion);
-  const updatingRef = useRef(false);
-  const updateNoticeTimerRef = useRef<number | null>(null);
+  const activeBannerRef = useRef<typeof activeBanner>(activeBanner);
+  const lastPongRef = useRef<number>(Date.now());
+  const pongTimeoutRef = useRef<number | null>(null);
 
   profileRef.current = profile;
   settingsRef.current = settings;
   peersRef.current = peers;
   tcpPortRef.current = tcpPort;
   localIpsRef.current = localIps;
+  activeBannerRef.current = activeBanner;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -166,94 +168,17 @@ export const App: React.FC = () => {
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
-  // Zero-reload live update: clear SW caches, swap updated CSS/assets in-place without
-  // reloading the window or cutting active WebSocket/WebRTC connections
-  const handleServerVersion = useCallback(async (newVersion: string) => {
+  // Lightweight version check strictly inside WebSocket 'welcome' — no polling or DOM hot-swapping
+  const handleServerVersion = useCallback((newVersion: string) => {
     if (!newVersion) return;
     if (!currentVersionRef.current) {
       currentVersionRef.current = newVersion;
       return;
     }
-    if (newVersion === currentVersionRef.current || updatingRef.current) return;
-
-    updatingRef.current = true;
-    const oldVersion = currentVersionRef.current;
+    if (newVersion === currentVersionRef.current) return;
     currentVersionRef.current = newVersion;
-
-    try {
-      // 1. Clear all old Service Worker caches and trigger registration update
-      if ('caches' in window) {
-        const keys = await caches.keys();
-        await Promise.all(keys.map((k) => caches.delete(k)));
-      }
-      if ('serviceWorker' in navigator) {
-        const regs = await navigator.serviceWorker.getRegistrations();
-        await Promise.all(regs.map((reg) => reg.update().catch(() => {})));
-      }
-
-      // 2. Fetch latest index.html with cache-busting query param
-      const res = await fetch(`/index.html?v=${encodeURIComponent(newVersion)}`, {
-        cache: 'no-store'
-      });
-      if (res.ok) {
-        const html = await res.text();
-        const doc = new DOMParser().parseFromString(html, 'text/html');
-
-        // Swap updated stylesheets in-place without FOUC
-        const newLinks = Array.from(doc.querySelectorAll('link[rel="stylesheet"]'));
-        const existingLinks = Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'));
-        const existingHrefs = new Set(existingLinks.map((el) => el.getAttribute('href')?.split('?')[0] || ''));
-
-        const loadedReplacements: HTMLLinkElement[] = [];
-        await Promise.all(
-          newLinks.map(
-            (link) =>
-              new Promise<void>((resolve) => {
-                const rawHref = link.getAttribute('href');
-                if (!rawHref) return resolve();
-                const baseHref = rawHref.split('?')[0];
-                const bustedHref = `${baseHref}?v=${encodeURIComponent(newVersion)}`;
-                const newEl = document.createElement('link');
-                newEl.rel = 'stylesheet';
-                newEl.href = bustedHref;
-                newEl.dataset.nexaLiveCss = newVersion;
-                newEl.onload = () => {
-                  loadedReplacements.push(newEl);
-                  resolve();
-                };
-                newEl.onerror = () => resolve();
-                document.head.appendChild(newEl);
-              })
-          )
-        );
-
-        // Remove superseded stylesheets only after new ones have loaded
-        if (loadedReplacements.length > 0) {
-          for (const oldEl of existingLinks) {
-            const base = oldEl.getAttribute('href')?.split('?')[0] || '';
-            if (base && (existingHrefs.has(base) || oldEl.dataset.nexaLiveCss === oldVersion)) {
-              oldEl.remove();
-            }
-          }
-        }
-
-        // Prefetch latest module bundle with cache-busting param (non-destructive: keeps active WebRTC/WS alive)
-        const moduleScript = doc.querySelector('script[type="module"][src]');
-        const scriptSrc = moduleScript?.getAttribute('src');
-        if (scriptSrc) {
-          const baseSrc = scriptSrc.split('?')[0];
-          fetch(`${baseSrc}?v=${encodeURIComponent(newVersion)}`, { cache: 'no-store' }).catch(() => {});
-        }
-      }
-
-      // 3. Show subtle frosted pill toast at the top ("NexaDrop updated") for 2.5 seconds
+    if (!activeBannerRef.current) {
       setUpdateNotice(true);
-      if (updateNoticeTimerRef.current) window.clearTimeout(updateNoticeTimerRef.current);
-      updateNoticeTimerRef.current = window.setTimeout(() => setUpdateNotice(false), 2600);
-    } catch {
-      // Keep active session untouched if offline
-    } finally {
-      updatingRef.current = false;
     }
   }, []);
 
@@ -638,10 +563,15 @@ export const App: React.FC = () => {
       wsRef.current = ws;
 
       if (ws.readyState === WebSocket.OPEN) {
-        if (bootstrapPeers) setPeers(bootstrapPeers);
+        lastPongRef.current = Date.now();
+        if (bootstrapPeers) {
+          const selfId = profileRef.current?.id;
+          setPeers(bootstrapPeers.filter((p) => p.id !== selfId));
+        }
       }
 
       ws.onopen = () => {
+        lastPongRef.current = Date.now();
         sendJoin(ws);
       };
 
@@ -654,7 +584,16 @@ export const App: React.FC = () => {
         }
 
         switch (msg.type) {
+          case 'pong': {
+            lastPongRef.current = Date.now();
+            if (pongTimeoutRef.current) {
+              window.clearTimeout(pongTimeoutRef.current);
+              pongTimeoutRef.current = null;
+            }
+            break;
+          }
           case 'welcome': {
+            lastPongRef.current = Date.now();
             if (typeof msg.version === 'string') {
               handleServerVersion(msg.version);
             }
@@ -663,7 +602,10 @@ export const App: React.FC = () => {
           case 'peers':
           case 'peer:registered':
           case 'peers:update': {
-            if (Array.isArray(msg.peers)) setPeers(msg.peers);
+            if (Array.isArray(msg.peers)) {
+              const selfId = profileRef.current?.id;
+              setPeers(msg.peers.filter((p: PeerInfo) => p.id !== selfId));
+            }
             break;
           }
 
@@ -827,6 +769,34 @@ export const App: React.FC = () => {
       connect();
     }
 
+    const clearPongTimeout = () => {
+      if (pongTimeoutRef.current) {
+        window.clearTimeout(pongTimeoutRef.current);
+        pongTimeoutRef.current = null;
+      }
+    };
+
+    const sendPingWithZombieCheck = (ws: WebSocket) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const sentAt = Date.now();
+      try {
+        ws.send('{"type":"ping"}');
+      } catch {
+        try { ws.close(); } catch {}
+        return;
+      }
+      clearPongTimeout();
+      // Zombie socket check: if no pong within 3s, force close & open a fresh connection
+      pongTimeoutRef.current = window.setTimeout(() => {
+        if (closedByUs) return;
+        if (lastPongRef.current < sentAt && wsRef.current === ws) {
+          try { ws.close(); } catch {}
+          if (reconnectTimer) window.clearTimeout(reconnectTimer);
+          connect();
+        }
+      }, 3000);
+    };
+
     const handleResume = () => {
       if (document.visibilityState && document.visibilityState !== 'visible') return;
       const ws = wsRef.current;
@@ -834,42 +804,26 @@ export const App: React.FC = () => {
         if (reconnectTimer) window.clearTimeout(reconnectTimer);
         connect();
       } else if (ws.readyState === WebSocket.OPEN) {
+        sendPingWithZombieCheck(ws);
         sendJoin(ws);
       }
     };
 
-    // Lightweight 5-second /version check for zero-reload live updates
-    const checkVersion = async () => {
-      try {
-        const res = await fetch('/version?t=' + Date.now(), { cache: 'no-store' });
-        if (res.ok) {
-          const data = await res.json();
-          if (typeof data.version === 'string') {
-            handleServerVersion(data.version);
-          }
-        }
-      } catch {}
-    };
     if (bootstrapVersion) {
       handleServerVersion(bootstrapVersion);
       bootstrapVersion = null;
-    } else {
-      checkVersion();
     }
-    const versionTimer = window.setInterval(checkVersion, 5000);
 
-    // 8-second heartbeat so phones switching Wi-Fi ↔ mobile data stay visible immediately
+    // Lightweight 15-byte keep-alive ping every 10 seconds with 3-second zombie recovery
     const pingTimer = window.setInterval(() => {
       const ws = wsRef.current;
       if (ws && ws.readyState === WebSocket.OPEN) {
-        try {
-          ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
-        } catch {}
+        sendPingWithZombieCheck(ws);
       } else if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
         if (reconnectTimer) window.clearTimeout(reconnectTimer);
         connect();
       }
-    }, 8000);
+    }, 10000);
 
     window.addEventListener('pageshow', handleResume);
     window.addEventListener('focus', handleResume);
@@ -877,7 +831,7 @@ export const App: React.FC = () => {
     document.addEventListener('visibilitychange', handleResume);
     return () => {
       closedByUs = true;
-      window.clearInterval(versionTimer);
+      clearPongTimeout();
       window.clearInterval(pingTimer);
       window.removeEventListener('pageshow', handleResume);
       window.removeEventListener('focus', handleResume);
@@ -1307,12 +1261,18 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Subtle top glass pill notification for zero-reload live updates */}
+      {/* Non-intrusive update pill shown only on WebSocket welcome version mismatch when idle */}
       {updateNotice && (
-        <div className="update-pill" role="status" aria-live="polite">
+        <button
+          type="button"
+          className="update-pill update-pill-btn"
+          onClick={() => window.location.reload()}
+          role="status"
+          aria-live="polite"
+        >
           <span className="update-pill-dot" />
-          NexaDrop updated
-        </div>
+          Update available — Tap to refresh
+        </button>
       )}
 
       {/* Toast */}

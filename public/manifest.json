@@ -1,7 +1,7 @@
 {
-  "name": "NexaDrop — by Nexa Tech",
+  "name": "NexaDrop",
   "short_name": "NexaDrop",
-  "description": "Hybrid AirDrop clone with iOS Liquid Glass UI for instant local file transfers across Desktop and Chrome.",
+  "description": "Send photos, videos, and large files instantly between nearby devices.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

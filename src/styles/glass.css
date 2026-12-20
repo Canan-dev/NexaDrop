@@ -129,20 +129,18 @@ body {
   100% { transform: translate(28px, 22px) scale(1.08); }
 }
 
-/* Liquid Glass primitives */
+/* Liquid Glass primitives — GPU blur limited to modals & bottom self-badge pill for locked 60fps */
 .glass-panel {
-  background: var(--glass-bg);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  background: rgba(20, 26, 42, 0.56);
   border: 1px solid var(--glass-border);
   border-top-color: var(--glass-border-top);
-  box-shadow: var(--glass-shadow);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
 .glass-modal {
   background: rgba(16, 20, 32, 0.78);
-  backdrop-filter: blur(28px) saturate(190%);
-  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
   border: 1px solid rgba(255, 255, 255, 0.22);
   border-top-color: rgba(255, 255, 255, 0.42);
   box-shadow: 0 32px 90px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.28);
@@ -156,9 +154,7 @@ body {
 }
 
 .glass-pill {
-  background: rgba(255, 255, 255, 0.09);
-  backdrop-filter: blur(20px) saturate(160%);
-  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  background: rgba(255, 255, 255, 0.1);
   border: 1px solid rgba(255, 255, 255, 0.18);
   border-top-color: rgba(255, 255, 255, 0.32);
   border-radius: 999px;
@@ -312,6 +308,7 @@ body {
   width: 780px;
   height: 780px;
   opacity: 0;
+  will-change: transform, opacity;
   animation: sonarExpand 4.2s var(--ease-smooth) infinite;
 }
 
@@ -660,6 +657,8 @@ body {
   padding: 8px 18px 8px 8px;
   border-radius: 999px;
   cursor: pointer;
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
   transition: transform 0.25s var(--spring), background 0.2s ease;
 }
 
@@ -994,9 +993,9 @@ button,
   max-width: 420px;
   margin: auto;
   max-height: calc(100dvh - max(40px, env(safe-area-inset-top) + env(safe-area-inset-bottom) + 24px));
-  background: rgba(28, 32, 48, 0.68);
-  backdrop-filter: blur(32px) saturate(180%);
-  -webkit-backdrop-filter: blur(32px) saturate(180%);
+  background: rgba(28, 32, 48, 0.72);
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
   border: 1px solid rgba(255, 255, 255, 0.16);
   box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.2);
   border-radius: 28px;
@@ -1280,6 +1279,13 @@ button,
   -webkit-backdrop-filter: blur(22px) saturate(180%);
   pointer-events: none;
   animation: updatePillFade 2.6s var(--ease-smooth) forwards;
+}
+
+.update-pill-btn {
+  pointer-events: auto;
+  cursor: pointer;
+  animation: none;
+  opacity: 1;
 }
 
 .update-pill-dot {

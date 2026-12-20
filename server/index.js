@@ -102,7 +102,6 @@ export function startServer(options = {}) {
     const urls = addresses.map((a) => `http://${a.address}:${actualPort}`);
     res.json({
       app: 'NexaDrop',
-      vendor: 'Nexa Tech',
       port: actualPort,
       tcpPort,
       hostname: os.hostname(),
@@ -547,7 +546,7 @@ if (isMain) {
   startServer()
     .then(({ port }) => {
       const ips = getLocalAddresses();
-      console.log(`\n  NexaDrop by Nexa Tech — Signaling & PWA Server running`);
+      console.log(`\n  NexaDrop Server running`);
       console.log(`  Local:   http://localhost:${port}`);
       for (const ip of ips) {
         console.log(`  Network: http://${ip.address}:${port} (${ip.name})`);

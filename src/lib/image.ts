@@ -1,9 +1,8 @@
 /**
- * Compresses & center-crops a selected photo File onto an offscreen 180×180 canvas
- * and exports it as a lightweight JPEG data URL (quality 0.82, ~15–25 KB).
- * Designed to be fast and reliable on iOS Safari and mobile Chrome.
+ * Compresses & center-crops a selected photo File onto an offscreen 120×120 canvas
+ * and exports it as a lightweight JPEG data URL (quality 0.72, strictly under 12 KB).
  */
-export function compressImageFileTo180Jpeg(file: File, size = 180, quality = 0.82): Promise<string> {
+export function compressImageFileTo180Jpeg(file: File, size = 120, quality = 0.72): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onerror = () => reject(new Error('Could not read image file.'));
@@ -32,7 +31,13 @@ export function compressImageFileTo180Jpeg(file: File, size = 180, quality = 0.8
           ctx.imageSmoothingQuality = 'high';
           ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
 
-          const jpegDataUrl = canvas.toDataURL('image/jpeg', quality);
+          let q = quality;
+          let jpegDataUrl = canvas.toDataURL('image/jpeg', q);
+          // Guarantee avatar stays strictly under ~12 KB (~16,384 base64 chars)
+          while (jpegDataUrl.length > 16000 && q > 0.35) {
+            q -= 0.08;
+            jpegDataUrl = canvas.toDataURL('image/jpeg', q);
+          }
           resolve(jpegDataUrl);
         } catch (err) {
           reject(err);

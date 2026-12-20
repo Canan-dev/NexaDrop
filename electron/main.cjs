@@ -116,7 +116,7 @@ function createWindow() {
     height: 780,
     minWidth: 720,
     minHeight: 560,
-    title: 'NexaDrop — by Nexa Tech',
+    title: 'NexaDrop',
     icon,
     backgroundColor: '#05070D',
     autoHideMenuBar: true,
@@ -148,7 +148,6 @@ function registerIpc() {
     const ips = getLocalIps();
     return {
       app: 'NexaDrop',
-      vendor: 'Nexa Tech',
       platform: os.platform(),
       hostname: os.hostname(),
       serverPort,

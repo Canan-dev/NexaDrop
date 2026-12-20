@@ -38,7 +38,7 @@ export const ProfileEditorModal: React.FC<ProfileEditorModalProps> = ({
     setProcessingPhoto(true);
     setPhotoError('');
     try {
-      const jpegDataUrl = await compressImageFileTo180Jpeg(file, 180, 0.82);
+      const jpegDataUrl = await compressImageFileTo180Jpeg(file, 120, 0.72);
       setPhoto(jpegDataUrl);
     } catch {
       setPhotoError('Could not process that image. Please try another photo.');
