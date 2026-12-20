@@ -28,6 +28,7 @@ import {
   saveSettings
 } from './lib/storage';
 import { formatBytes, formatSpeed, generateThumbnailFromFile, playChime } from './lib/format';
+import { recompressDataUrlToJpeg } from './lib/image';
 import { WebRtcTransferManager } from './lib/webrtc';
 import { Avatar } from './components/Avatar';
 import { ProfileEditorModal } from './components/ProfileEditorModal';
@@ -50,21 +51,31 @@ let bootstrapVersion: string | null = null;
 
 try {
   if (typeof window !== 'undefined') {
+    // Purge any stale Service Worker caches immediately on load
+    if ('caches' in window) {
+      caches.keys().then((keys) => keys.forEach((k) => caches.delete(k))).catch(() => {});
+    }
+
     initialProfile = loadProfileSyncFromLocalStorage();
     const isElectronBoot = Boolean(window.nexaElectron?.isElectron);
     bootstrapWs = new WebSocket(getWsUrl());
     bootstrapWs.onopen = () => {
       const savedProfile = loadProfileSyncFromLocalStorage();
-      bootstrapWs?.send(
-        JSON.stringify({
-          type: 'join',
-          info: {
-            ...savedProfile,
-            tcpPort: isElectronBoot ? 55443 : null,
-            localIps: []
-          }
-        })
-      );
+      const safePhoto =
+        savedProfile.photo && savedProfile.photo.length <= 25000 ? savedProfile.photo : '';
+      try {
+        bootstrapWs?.send(
+          JSON.stringify({
+            type: 'join',
+            info: {
+              ...savedProfile,
+              photo: safePhoto,
+              tcpPort: isElectronBoot ? 55443 : null,
+              localIps: []
+            }
+          })
+        );
+      } catch {}
     };
     bootstrapWs.onmessage = (event) => {
       try {
@@ -550,13 +561,38 @@ export const App: React.FC = () => {
     const sendJoin = (ws: WebSocket) => {
       if (ws.readyState !== WebSocket.OPEN) return;
       const savedProfile = loadProfileSyncFromLocalStorage();
-      const cur = {
+      const merged = {
         ...savedProfile,
         ...profileRef.current,
         tcpPort: isElectron ? tcpPortRef.current : null,
         localIps: isElectron ? localIpsRef.current : []
       };
-      ws.send(JSON.stringify({ type: 'join', info: cur }));
+      const isPhotoOversized = Boolean(merged.photo && merged.photo.length > 25000);
+      const safeInfo = {
+        ...merged,
+        photo: isPhotoOversized ? '' : merged.photo
+      };
+
+      try {
+        ws.send(JSON.stringify({ type: 'join', info: safeInfo }));
+      } catch {}
+
+      if (isPhotoOversized && merged.photo) {
+        recompressDataUrlToJpeg(merged.photo, 110, 0.7)
+          .then((compactPhoto) => {
+            const updated: UserProfile = { ...merged, photo: compactPhoto };
+            profileRef.current = updated;
+            setProfile(updated);
+            saveProfileSyncToLocalStorage(updated);
+            persistProfile(updated).catch(() => {});
+            if (ws.readyState === WebSocket.OPEN) {
+              try {
+                ws.send(JSON.stringify({ type: 'peer:update', profile: updated }));
+              } catch {}
+            }
+          })
+          .catch(() => {});
+      }
     };
 
     const bindSocket = (ws: WebSocket) => {
@@ -565,8 +601,9 @@ export const App: React.FC = () => {
       if (ws.readyState === WebSocket.OPEN) {
         lastPongRef.current = Date.now();
         if (bootstrapPeers) {
-          const selfId = profileRef.current?.id;
-          setPeers(bootstrapPeers.filter((p) => p.id !== selfId));
+          const myId = profileRef.current?.id;
+          const others = bootstrapPeers.filter((p) => p.id && p.id !== myId);
+          setPeers(others);
         }
       }
 
@@ -594,6 +631,8 @@ export const App: React.FC = () => {
           }
           case 'welcome': {
             lastPongRef.current = Date.now();
+            const myId = msg.id || profileRef.current?.id;
+            console.log(`[NexaDrop] Connected as ${myId} | Online peers: ${peersRef.current.length}`);
             if (typeof msg.version === 'string') {
               handleServerVersion(msg.version);
             }
@@ -603,8 +642,10 @@ export const App: React.FC = () => {
           case 'peer:registered':
           case 'peers:update': {
             if (Array.isArray(msg.peers)) {
-              const selfId = profileRef.current?.id;
-              setPeers(msg.peers.filter((p: PeerInfo) => p.id !== selfId));
+              const myId = profileRef.current?.id;
+              const others = msg.peers.filter((p: PeerInfo) => p.id && p.id !== myId);
+              setPeers(others);
+              console.log(`[NexaDrop] Connected as ${myId} | Online peers: ${others.length}`);
             }
             break;
           }

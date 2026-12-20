@@ -200,14 +200,16 @@ export function startServer(options = {}) {
     }
   }
 
-  function buildPeerList(excludeId, room = UNIFIED_ROOM) {
+  function buildPeerList() {
     const list = [];
     for (const [id, peer] of peers.entries()) {
-      if (id === excludeId) continue;
-      if (peer.room !== room) continue;
       list.push({
         ...peer.profile,
-        room: peer.room,
+        id,
+        name: peer.profile.name || 'Device',
+        phone: peer.profile.phone || '',
+        photo: peer.profile.photo || '',
+        deviceType: peer.profile.deviceType || 'phone',
         remoteIp: peer.remoteIp,
         connectedAt: peer.connectedAt
       });
@@ -215,16 +217,15 @@ export function startServer(options = {}) {
     return list;
   }
 
-  function broadcastPeers(room = UNIFIED_ROOM, excludeId = null) {
-    for (const [id, peer] of peers.entries()) {
-      if (peer.room !== room) continue;
-      if (excludeId && id === excludeId) continue;
-      const peerList = buildPeerList(id, room);
-      sendJson(peer.ws, {
-        type: 'peers',
-        room,
-        peers: peerList
-      });
+  function broadcastPeers() {
+    const list = buildPeerList();
+    const payload = JSON.stringify({ type: 'peers', peers: list });
+    for (const peer of peers.values()) {
+      if (peer.ws && peer.ws.readyState === WebSocket.OPEN) {
+        try {
+          peer.ws.send(payload);
+        } catch {}
+      }
     }
   }
 
@@ -266,19 +267,16 @@ export function startServer(options = {}) {
           peers.set(currentPeerId, {
             ws,
             profile,
-            room,
             remoteIp,
             connectedAt: existing?.connectedAt || Date.now()
           });
-          // Reply immediately with the current room's peer list
-          ws.send(
-            JSON.stringify({
-              type: 'peers',
-              peers: buildPeerList(currentPeerId, room)
-            })
-          );
-          // Broadcast to all other peers in the same millisecond
-          broadcastPeers(room, currentPeerId);
+          // Reply immediately with welcome + id and broadcast full peer list to everyone
+          sendJson(ws, {
+            type: 'welcome',
+            id: currentPeerId,
+            version: APP_VERSION
+          });
+          broadcastPeers();
           break;
         }
 
@@ -286,14 +284,13 @@ export function startServer(options = {}) {
           if (!currentPeerId || !peers.has(currentPeerId)) return;
           const entry = peers.get(currentPeerId);
           entry.profile = sanitizeProfile({ ...entry.profile, ...(msg.profile || {}), id: currentPeerId });
-          broadcastPeers(entry.room);
+          broadcastPeers();
           break;
         }
 
         case 'peer:refresh': {
           if (!currentPeerId || !peers.has(currentPeerId)) return;
-          const entry = peers.get(currentPeerId);
-          broadcastPeers(entry.room);
+          broadcastPeers();
           break;
         }
 
@@ -475,15 +472,18 @@ export function startServer(options = {}) {
       }
     });
 
-    ws.on('close', () => {
+    const removeCurrentPeer = () => {
       if (currentPeerId) {
         const entry = peers.get(currentPeerId);
         if (entry && entry.ws === ws) {
           peers.delete(currentPeerId);
-          broadcastPeers(entry.room);
+          broadcastPeers();
         }
       }
-    });
+    };
+
+    ws.on('close', removeCurrentPeer);
+    ws.on('error', removeCurrentPeer);
   });
 
   // Fast 8-second heartbeat to prune dead sockets when phones switch Wi-Fi ↔ mobile data
@@ -503,7 +503,7 @@ export function startServer(options = {}) {
         peer.ws.ping();
       } catch {}
     }
-    if (pruned) broadcastPeers(UNIFIED_ROOM);
+    if (pruned) broadcastPeers();
   }, 8000);
   heartbeat.unref?.();
 

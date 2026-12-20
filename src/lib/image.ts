@@ -50,6 +50,50 @@ export function compressImageFileTo180Jpeg(file: File, size = 120, quality = 0.7
   });
 }
 
+/**
+ * Re-compresses an existing oversized base64 data URL via an offscreen canvas
+ * (110×110 JPEG at 0.7 quality) so WebSocket join frames never exceed limits.
+ */
+export function recompressDataUrlToJpeg(dataUrl: string, size = 110, quality = 0.7): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return reject(new Error('Canvas context unavailable.'));
+
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, size, size);
+
+        const natW = img.naturalWidth || img.width;
+        const natH = img.naturalHeight || img.height;
+        const side = Math.min(natW, natH);
+        const sx = Math.max(0, (natW - side) / 2);
+        const sy = Math.max(0, (natH - side) / 2);
+
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
+        ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+
+        let q = quality;
+        let out = canvas.toDataURL('image/jpeg', q);
+        while (out.length > 24000 && q > 0.35) {
+          q -= 0.08;
+          out = canvas.toDataURL('image/jpeg', q);
+        }
+        resolve(out);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    img.onerror = () => reject(new Error('Could not decode avatar data URL.'));
+    img.src = dataUrl;
+  });
+}
+
 export function dataUrlToBlob(dataUrl: string): Blob | null {
   try {
     const parts = dataUrl.split(',');
