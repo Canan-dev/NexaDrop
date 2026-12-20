@@ -1,0 +1,62 @@
+{
+  "name": "nexadrop",
+  "version": "1.0.0",
+  "description": "NexaDrop by Nexa Tech — Hybrid Apple AirDrop clone with iOS Liquid Glass UI for Desktop (Electron) and Chrome PWA",
+  "author": "Nexa Tech",
+  "main": "electron/main.cjs",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "server": "node server/index.js",
+    "start": "npm run build && node server/index.js",
+    "electron": "electron .",
+    "electron:dev": "vite --port 5173",
+    "electron:build": "npm run build && electron-builder",
+    "icons": "node scripts/generate-icons.mjs"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "lucide-react": "^0.475.0",
+    "qrcode": "^1.5.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.10.0",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@types/ws": "^8.5.13",
+    "@vitejs/plugin-react": "^4.3.4",
+    "electron": "^34.0.0",
+    "electron-builder": "^25.1.8",
+    "sharp": "^0.33.5",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7"
+  },
+  "build": {
+    "appId": "com.nexatech.nexadrop",
+    "productName": "NexaDrop",
+    "files": [
+      "dist/**/*",
+      "public/**/*",
+      "server/**/*",
+      "electron/**/*",
+      "package.json"
+    ],
+    "win": {
+      "target": "nsis",
+      "icon": "public/icon-512.png"
+    },
+    "mac": {
+      "icon": "public/icon-512.png"
+    },
+    "linux": {
+      "icon": "public/icon-512.png"
+    }
+  }
+}

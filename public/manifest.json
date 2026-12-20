@@ -1,0 +1,32 @@
+{
+  "name": "NexaDrop — by Nexa Tech",
+  "short_name": "NexaDrop",
+  "description": "Hybrid AirDrop clone with iOS Liquid Glass UI for instant local file transfers across Desktop and Chrome.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#05070D",
+  "theme_color": "#0A84FF",
+  "categories": ["utilities", "productivity"],
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}

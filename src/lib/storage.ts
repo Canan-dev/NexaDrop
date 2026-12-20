@@ -1,0 +1,201 @@
+import type { AppSettings, TransferHistoryItem, UserProfile } from '../types';
+import { blobToDataUrl, dataUrlToBlob } from './image';
+
+const DB_NAME = 'nexadrop-db';
+const DB_VERSION = 1;
+const STORE_PROFILE = 'profile';
+const PROFILE_KEY = 'current';
+const LS_PROFILE_KEY = 'nexadrop_profile_v1';
+const LS_SETTINGS_KEY = 'nexadrop_settings_v1';
+const LS_HISTORY_KEY = 'nexadrop_history_v1';
+
+export const DEFAULT_SETTINGS: AppSettings = {
+  alwaysAsk: true, // Strictly ON by default!
+  soundEnabled: true,
+  notificationsEnabled: true
+};
+
+function openDb(): Promise<IDBDatabase | null> {
+  return new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') return resolve(null);
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_PROFILE)) {
+        db.createObjectStore(STORE_PROFILE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => resolve(null);
+  });
+}
+
+async function idbGetProfile(): Promise<(Partial<UserProfile> & { photoBlob?: Blob | null }) | null> {
+  const db = await openDb();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PROFILE, 'readonly');
+      const store = tx.objectStore(STORE_PROFILE);
+      const req = store.get(PROFILE_KEY);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
+async function idbSetProfile(profile: UserProfile): Promise<void> {
+  const db = await openDb();
+  if (!db) return;
+  const photoBlob = profile.photo ? dataUrlToBlob(profile.photo) : null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_PROFILE, 'readwrite');
+      const store = tx.objectStore(STORE_PROFILE);
+      store.put({ ...profile, photoBlob }, PROFILE_KEY);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+function detectDeviceName(): string {
+  const ua = navigator.userAgent;
+  if (/iPhone/i.test(ua)) return 'iPhone';
+  if (/iPad/i.test(ua)) return 'iPad';
+  if (/Android/i.test(ua)) return 'Android Phone';
+  if (/Windows/i.test(ua)) return window.nexaElectron ? 'Windows PC' : 'Chrome on Windows';
+  if (/Macintosh/i.test(ua)) return window.nexaElectron ? 'Mac' : 'Chrome on Mac';
+  if (/Linux/i.test(ua)) return window.nexaElectron ? 'Linux PC' : 'Chrome on Linux';
+  return window.nexaElectron ? 'NexaDrop Desktop' : 'Web Browser';
+}
+
+function createDefaultProfile(): UserProfile {
+  const id = typeof crypto !== 'undefined' && crypto.randomUUID
+    ? crypto.randomUUID()
+    : `nd-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+  const deviceName = detectDeviceName();
+  return {
+    id,
+    name: window.nexaElectron ? deviceName : 'Guest User',
+    phone: '',
+    photo: '',
+    deviceName,
+    deviceType: window.nexaElectron ? 'desktop' : 'web',
+    platform: navigator.platform || 'Web',
+    syncedDeviceIds: []
+  };
+}
+
+/**
+ * Loads the persisted profile across Electron userData, IndexedDB (photo Blob), and localStorage.
+ */
+export async function loadPersistedProfile(): Promise<UserProfile> {
+  let saved: Partial<UserProfile> | null = null;
+
+  // 1. Electron native userData takes priority inside the Desktop app
+  if (window.nexaElectron?.loadProfile) {
+    try {
+      saved = await window.nexaElectron.loadProfile();
+    } catch {}
+  }
+
+  // 2. IndexedDB (stores compressed photo Blob cleanly)
+  if (!saved) {
+    const idb = await idbGetProfile();
+    if (idb) {
+      let photo = idb.photo || '';
+      if (!photo && idb.photoBlob) {
+        try {
+          photo = await blobToDataUrl(idb.photoBlob);
+        } catch {}
+      }
+      saved = { ...idb, photo };
+    }
+  }
+
+  // 3. localStorage fallback
+  if (!saved) {
+    try {
+      const raw = localStorage.getItem(LS_PROFILE_KEY);
+      if (raw) saved = JSON.parse(raw);
+    } catch {}
+  }
+
+  const defaults = createDefaultProfile();
+  const merged: UserProfile = {
+    id: saved?.id || defaults.id,
+    name: saved?.name?.trim() || defaults.name,
+    phone: saved?.phone?.trim() || '',
+    photo: saved?.photo || '',
+    deviceName: saved?.deviceName || defaults.deviceName,
+    deviceType: window.nexaElectron ? 'desktop' : 'web',
+    platform: defaults.platform,
+    syncedDeviceIds: Array.isArray(saved?.syncedDeviceIds) ? saved!.syncedDeviceIds : []
+  };
+
+  // Ensure it's saved everywhere for instant restoration next time
+  await persistProfile(merged);
+  return merged;
+}
+
+export async function persistProfile(profile: UserProfile): Promise<void> {
+  // Save to IndexedDB (includes Blob)
+  await idbSetProfile(profile);
+
+  // Save to localStorage
+  try {
+    localStorage.setItem(LS_PROFILE_KEY, JSON.stringify(profile));
+  } catch {
+    // If photo makes localStorage exceed quota, still persist metadata
+    try {
+      localStorage.setItem(LS_PROFILE_KEY, JSON.stringify({ ...profile, photo: '' }));
+    } catch {}
+  }
+
+  // Save to Electron userData
+  if (window.nexaElectron?.saveProfile) {
+    try {
+      await window.nexaElectron.saveProfile(profile);
+    } catch {}
+  }
+}
+
+export function loadSettings(): AppSettings {
+  try {
+    const raw = localStorage.getItem(LS_SETTINGS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      return {
+        alwaysAsk: typeof parsed.alwaysAsk === 'boolean' ? parsed.alwaysAsk : true,
+        soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
+        notificationsEnabled: typeof parsed.notificationsEnabled === 'boolean' ? parsed.notificationsEnabled : true
+      };
+    }
+  } catch {}
+  return { ...DEFAULT_SETTINGS };
+}
+
+export function saveSettings(settings: AppSettings): void {
+  try {
+    localStorage.setItem(LS_SETTINGS_KEY, JSON.stringify(settings));
+  } catch {}
+}
+
+export function loadHistory(): TransferHistoryItem[] {
+  try {
+    const raw = localStorage.getItem(LS_HISTORY_KEY);
+    if (raw) return JSON.parse(raw).slice(0, 40);
+  } catch {}
+  return [];
+}
+
+export function saveHistory(items: TransferHistoryItem[]): void {
+  try {
+    localStorage.setItem(LS_HISTORY_KEY, JSON.stringify(items.slice(0, 40)));
+  } catch {}
+}
