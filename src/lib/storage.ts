@@ -75,9 +75,10 @@ function detectDeviceName(): string {
 }
 
 function createDefaultProfile(): UserProfile {
-  const id = typeof crypto !== 'undefined' && crypto.randomUUID
-    ? crypto.randomUUID()
-    : `nd-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+  const id =
+    typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `nd-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
   const deviceName = detectDeviceName();
   return {
     id,
@@ -92,7 +93,25 @@ function createDefaultProfile(): UserProfile {
 }
 
 /**
- * Loads the persisted profile across Electron userData, IndexedDB (photo Blob), and localStorage.
+ * Synchronous write to localStorage so mobile Safari/Chrome saves immediately
+ * without waiting on async IndexedDB transactions.
+ */
+export function saveProfileSyncToLocalStorage(profile: UserProfile): void {
+  try {
+    localStorage.setItem(LS_PROFILE_KEY, JSON.stringify(profile));
+  } catch {
+    try {
+      localStorage.setItem(
+        LS_PROFILE_KEY,
+        JSON.stringify({ ...profile, photo: '' })
+      );
+    } catch {}
+  }
+}
+
+/**
+ * Loads the persisted profile across Electron userData, localStorage (fast synchronous),
+ * and IndexedDB (reliable blob fallback).
  */
 export async function loadPersistedProfile(): Promise<UserProfile> {
   let saved: Partial<UserProfile> | null = null;
@@ -104,26 +123,32 @@ export async function loadPersistedProfile(): Promise<UserProfile> {
     } catch {}
   }
 
-  // 2. IndexedDB (stores compressed photo Blob cleanly)
-  if (!saved) {
-    const idb = await idbGetProfile();
-    if (idb) {
-      let photo = idb.photo || '';
-      if (!photo && idb.photoBlob) {
-        try {
-          photo = await blobToDataUrl(idb.photoBlob);
-        } catch {}
-      }
-      saved = { ...idb, photo };
-    }
-  }
-
-  // 3. localStorage fallback
+  // 2. localStorage (instant, reliable on iOS Safari & Chrome with 180x180 JPEG ~15-25 KB)
   if (!saved) {
     try {
       const raw = localStorage.getItem(LS_PROFILE_KEY);
       if (raw) saved = JSON.parse(raw);
     } catch {}
+  }
+
+  // 3. IndexedDB (also used to restore photo if localStorage missed it)
+  const idb = await idbGetProfile();
+  if (!saved && idb) {
+    let photo = idb.photo || '';
+    if (!photo && idb.photoBlob) {
+      try {
+        photo = await blobToDataUrl(idb.photoBlob);
+      } catch {}
+    }
+    saved = { ...idb, photo };
+  } else if (saved && !saved.photo && idb) {
+    if (idb.photo) {
+      saved.photo = idb.photo;
+    } else if (idb.photoBlob) {
+      try {
+        saved.photo = await blobToDataUrl(idb.photoBlob);
+      } catch {}
+    }
   }
 
   const defaults = createDefaultProfile();
@@ -138,26 +163,24 @@ export async function loadPersistedProfile(): Promise<UserProfile> {
     syncedDeviceIds: Array.isArray(saved?.syncedDeviceIds) ? saved!.syncedDeviceIds : []
   };
 
-  // Ensure it's saved everywhere for instant restoration next time
-  await persistProfile(merged);
+  // Keep localStorage + IndexedDB + Electron in sync
+  saveProfileSyncToLocalStorage(merged);
+  idbSetProfile(merged).catch(() => {});
   return merged;
 }
 
+/**
+ * Persists profile synchronously to localStorage first, then asynchronously to IndexedDB
+ * and Electron userData.
+ */
 export async function persistProfile(profile: UserProfile): Promise<void> {
-  // Save to IndexedDB (includes Blob)
+  // 1. Synchronous localStorage write (guarantees instant persistence on phone)
+  saveProfileSyncToLocalStorage(profile);
+
+  // 2. IndexedDB write (stores both data URL and Blob)
   await idbSetProfile(profile);
 
-  // Save to localStorage
-  try {
-    localStorage.setItem(LS_PROFILE_KEY, JSON.stringify(profile));
-  } catch {
-    // If photo makes localStorage exceed quota, still persist metadata
-    try {
-      localStorage.setItem(LS_PROFILE_KEY, JSON.stringify({ ...profile, photo: '' }));
-    } catch {}
-  }
-
-  // Save to Electron userData
+  // 3. Electron userData write
   if (window.nexaElectron?.saveProfile) {
     try {
       await window.nexaElectron.saveProfile(profile);

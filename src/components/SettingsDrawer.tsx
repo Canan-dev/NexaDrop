@@ -117,7 +117,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
               <p>
                 {settings.alwaysAsk
                   ? 'Strict mode ON — every sender must be manually Accepted before any bytes transfer.'
-                  : 'Auto-accept ON for your QR/PIN synced devices. Strangers still require manual Accept.'}
+                  : 'Auto-accept ON for trusted devices. New senders still require manual Accept.'}
               </p>
             </div>
             <button

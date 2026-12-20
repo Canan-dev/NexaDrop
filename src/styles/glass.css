@@ -660,9 +660,22 @@ body,
   background: rgba(255, 255, 255, 0.07);
   border: 1px solid rgba(255, 255, 255, 0.16);
   color: var(--text-primary);
-  font-size: 14px;
+  font-size: 16px !important;
   outline: none;
   transition: border-color 0.2s ease, background 0.2s ease;
+}
+
+input,
+textarea {
+  font-size: 16px !important;
+}
+
+button,
+.glass-btn,
+.glass-pill,
+.self-badge,
+.peer-node {
+  touch-action: manipulation;
 }
 
 .glass-input:focus {
@@ -814,7 +827,7 @@ body,
   font-variant-numeric: tabular-nums;
 }
 
-/* QR & PIN Sync */
+/* QR frame for opening NexaDrop on phone */
 .qr-frame {
   background: #fff;
   padding: 12px;
@@ -823,45 +836,6 @@ body,
   align-items: center;
   justify-content: center;
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
-}
-
-.pin-display {
-  font-size: 32px;
-  font-weight: 800;
-  letter-spacing: 0.24em;
-  text-indent: 0.24em;
-  color: #fff;
-  text-align: center;
-  padding: 10px 16px;
-  border-radius: 16px;
-  background: rgba(10, 132, 255, 0.18);
-  border: 1px solid rgba(10, 132, 255, 0.45);
-  font-variant-numeric: tabular-nums;
-}
-
-.tab-switch {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 4px;
-  background: rgba(255, 255, 255, 0.06);
-  padding: 4px;
-  border-radius: 14px;
-}
-
-.tab-switch button {
-  padding: 8px 10px;
-  border-radius: 10px;
-  border: none;
-  background: transparent;
-  color: var(--text-secondary);
-  font-size: 13px;
-  font-weight: 600;
-  cursor: pointer;
-}
-
-.tab-switch button.active {
-  background: rgba(255, 255, 255, 0.16);
-  color: #fff;
 }
 
 /* Settings Drawer */

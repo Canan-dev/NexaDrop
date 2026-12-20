@@ -1,33 +1,25 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Camera, QrCode, X, Check, Trash2 } from 'lucide-react';
+import { Camera, X, Check } from 'lucide-react';
 import type { UserProfile } from '../types';
-import { compressProfilePhoto } from '../lib/image';
+import { compressImageFileTo180Jpeg } from '../lib/image';
 import { Avatar } from './Avatar';
 
 interface ProfileEditorModalProps {
   profile: UserProfile;
   onSave: (updated: UserProfile) => void;
   onClose: () => void;
-  onOpenSync: () => void;
 }
 
 export const ProfileEditorModal: React.FC<ProfileEditorModalProps> = ({
   profile,
   onSave,
-  onClose,
-  onOpenSync
+  onClose
 }) => {
   const [name, setName] = useState(profile.name);
   const [phone, setPhone] = useState(profile.phone);
   const [photo, setPhoto] = useState(profile.photo);
-
-  // Cropper state when uploading a new image
-  const [rawImgSrc, setRawImgSrc] = useState<string | null>(null);
-  const [imgDims, setImgDims] = useState<{ w: number; h: number }>({ w: 1, h: 1 });
-  const [zoom, setZoom] = useState(1);
-  const [offset, setOffset] = useState({ x: 0, y: 0 });
-  const dragging = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
-  const imgRef = useRef<HTMLImageElement | null>(null);
+  const [processingPhoto, setProcessingPhoto] = useState(false);
+  const [photoError, setPhotoError] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -38,181 +30,109 @@ export const ProfileEditorModal: React.FC<ProfileEditorModalProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      const src = String(reader.result || '');
-      const probe = new Image();
-      probe.onload = () => {
-        setImgDims({ w: probe.naturalWidth || 1, h: probe.naturalHeight || 1 });
-        setZoom(1);
-        setOffset({ x: 0, y: 0 });
-        setRawImgSrc(src);
-      };
-      probe.src = src;
-    };
-    reader.readAsDataURL(file);
     e.target.value = '';
+    if (!file) return;
+
+    setProcessingPhoto(true);
+    setPhotoError('');
+    try {
+      const jpegDataUrl = await compressImageFileTo180Jpeg(file, 180, 0.82);
+      setPhoto(jpegDataUrl);
+    } catch {
+      setPhotoError('Could not process that image. Please try another photo.');
+    } finally {
+      setProcessingPhoto(false);
+    }
   };
 
-  const applyCrop = () => {
-    if (!imgRef.current) return;
-    const previewSize = 148;
-    const scaleTo256 = 256 / previewSize;
-    const { dataUrl } = compressProfilePhoto(
-      imgRef.current,
-      {
-        zoom,
-        offsetX: offset.x * scaleTo256,
-        offsetY: offset.y * scaleTo256
-      },
-      256
-    );
-    if (dataUrl) {
-      setPhoto(dataUrl);
-    }
-    setRawImgSrc(null);
-  };
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (processingPhoto) return;
 
-  const handleSave = () => {
-    let finalPhoto = photo;
-    if (rawImgSrc && imgRef.current) {
-      const previewSize = 148;
-      const scaleTo256 = 256 / previewSize;
-      const { dataUrl } = compressProfilePhoto(
-        imgRef.current,
-        {
-          zoom,
-          offsetX: offset.x * scaleTo256,
-          offsetY: offset.y * scaleTo256
-        },
-        256
-      );
-      if (dataUrl) finalPhoto = dataUrl;
-    }
-
-    onSave({
+    const updated: UserProfile = {
       ...profile,
       name: name.trim() || 'NexaDrop User',
       phone: phone.trim(),
-      photo: finalPhoto
-    });
+      photo
+    };
+    onSave(updated);
     onClose();
   };
 
-  // Compute preview transform inside 148px circle
-  const previewSize = 148;
-  const baseScale = Math.max(previewSize / imgDims.w, previewSize / imgDims.h);
-  const drawW = imgDims.w * baseScale * zoom;
-  const drawH = imgDims.h * baseScale * zoom;
-
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="glass-modal modal-card" onClick={(e) => e.stopPropagation()}>
+      <form
+        className="glass-modal modal-card"
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={handleSubmit}
+      >
         <div className="modal-header">
           <div>
-            <h3>Your NexaDrop Profile</h3>
+            <h3>Your Profile</h3>
             <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
-              Saved locally — no login required
+              Saved on this device — no login required
             </p>
           </div>
-          <button className="close-circle" onClick={onClose} aria-label="Close">
+          <button type="button" className="close-circle" onClick={onClose} aria-label="Close">
             <X size={16} />
           </button>
         </div>
 
+        {/* Profile Photo Picker */}
         <div className="cropper-stage">
-          {rawImgSrc ? (
-            <>
-              <div
-                className="cropper-circle"
-                onPointerDown={(e) => {
-                  dragging.current = { startX: e.clientX, startY: e.clientY, origX: offset.x, origY: offset.y };
-                  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-                }}
-                onPointerMove={(e) => {
-                  if (!dragging.current) return;
-                  setOffset({
-                    x: dragging.current.origX + (e.clientX - dragging.current.startX),
-                    y: dragging.current.origY + (e.clientY - dragging.current.startY)
-                  });
-                }}
-                onPointerUp={() => {
-                  dragging.current = null;
-                }}
-              >
-                <img
-                  ref={imgRef}
-                  src={rawImgSrc}
-                  alt="Crop preview"
-                  style={{
-                    width: drawW,
-                    height: drawH,
-                    transform: `translate(${offset.x}px, ${offset.y}px)`
-                  }}
-                />
-              </div>
-              <div className="zoom-row">
-                <span>Zoom</span>
-                <input
-                  type="range"
-                  min={1}
-                  max={3}
-                  step={0.05}
-                  value={zoom}
-                  onChange={(e) => setZoom(Number(e.target.value))}
-                />
-              </div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button className="glass-btn" onClick={() => setRawImgSrc(null)} style={{ padding: '7px 14px', fontSize: 12.5 }}>
-                  Cancel Crop
-                </button>
-                <button className="glass-btn primary" onClick={applyCrop} style={{ padding: '7px 14px', fontSize: 12.5 }}>
-                  <Check size={14} /> Apply 256×256 Photo
-                </button>
-              </div>
-            </>
-          ) : (
-            <>
-              <div style={{ position: 'relative', cursor: 'pointer' }} onClick={() => fileInputRef.current?.click()}>
-                <Avatar name={name || 'NexaDrop User'} photo={photo} seed={profile.id} size={116} />
-                <div
-                  style={{
-                    position: 'absolute',
-                    bottom: 2,
-                    right: 2,
-                    width: 34,
-                    height: 34,
-                    borderRadius: '50%',
-                    background: 'linear-gradient(135deg, #0a84ff, #5e5ce6)',
-                    border: '2px solid rgba(255,255,255,0.6)',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center'
-                  }}
-                >
-                  <Camera size={16} color="#fff" />
-                </div>
-              </div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button className="glass-pill icon-btn" onClick={() => fileInputRef.current?.click()}>
-                  <Camera size={14} /> {photo ? 'Change Photo' : 'Upload Photo'}
-                </button>
-                {photo && (
-                  <button
-                    className="glass-pill icon-btn"
-                    style={{ color: '#ff9c96' }}
-                    onClick={() => setPhoto('')}
-                    title="Remove photo"
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                )}
-              </div>
-            </>
+          <button
+            type="button"
+            style={{
+              position: 'relative',
+              background: 'transparent',
+              border: 'none',
+              padding: 0,
+              cursor: 'pointer'
+            }}
+            onClick={() => fileInputRef.current?.click()}
+            aria-label="Choose profile photo"
+          >
+            <Avatar
+              name={name || 'NexaDrop User'}
+              photo={photo}
+              seed={profile.id}
+              size={120}
+            />
+            <div
+              style={{
+                position: 'absolute',
+                bottom: 2,
+                right: 2,
+                width: 36,
+                height: 36,
+                borderRadius: '50%',
+                background: 'linear-gradient(135deg, #0a84ff, #5e5ce6)',
+                border: '2px solid rgba(255,255,255,0.65)',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center'
+              }}
+            >
+              <Camera size={16} color="#fff" />
+            </div>
+          </button>
+
+          <button
+            type="button"
+            className="glass-pill icon-btn"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={processingPhoto}
+          >
+            <Camera size={14} />
+            {processingPhoto ? 'Optimizing…' : photo ? 'Change Photo' : 'Choose Photo'}
+          </button>
+
+          {photoError && (
+            <p style={{ fontSize: 12, color: '#ff9c96', textAlign: 'center' }}>{photoError}</p>
           )}
+
           <input
             ref={fileInputRef}
             type="file"
@@ -222,20 +142,24 @@ export const ProfileEditorModal: React.FC<ProfileEditorModalProps> = ({
           />
         </div>
 
+        {/* Name Input */}
         <div className="field-group">
-          <label htmlFor="nd-name">Display Name</label>
+          <label htmlFor="nd-name">Name</label>
           <input
             id="nd-name"
             className="glass-input"
+            type="text"
             value={name}
             maxLength={48}
             placeholder="e.g., Canan"
             onChange={(e) => setName(e.target.value)}
+            autoComplete="name"
           />
         </div>
 
+        {/* Phone Number Input */}
         <div className="field-group">
-          <label htmlFor="nd-phone">Phone Number (optional, shown on radar)</label>
+          <label htmlFor="nd-phone">Phone Number</label>
           <input
             id="nd-phone"
             className="glass-input"
@@ -244,33 +168,20 @@ export const ProfileEditorModal: React.FC<ProfileEditorModalProps> = ({
             maxLength={28}
             placeholder="e.g., +256 7XX XXX XXX"
             onChange={(e) => setPhone(e.target.value)}
+            autoComplete="tel"
           />
         </div>
 
+        {/* Save Button */}
         <button
-          className="glass-btn"
-          style={{ width: '100%', justifyContent: 'space-between' }}
-          onClick={() => {
-            handleSave();
-            onOpenSync();
-          }}
+          type="submit"
+          className="glass-btn primary"
+          style={{ width: '100%' }}
+          disabled={processingPhoto}
         >
-          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <QrCode size={16} color="#64d2ff" />
-            Sync Profile to Another Device
-          </span>
-          <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>QR / PIN →</span>
+          <Check size={16} /> Save
         </button>
-
-        <div className="btn-row">
-          <button className="glass-btn" onClick={onClose}>
-            Cancel
-          </button>
-          <button className="glass-btn primary" onClick={handleSave}>
-            <Check size={16} /> Save Profile
-          </button>
-        </div>
-      </div>
+      </form>
     </div>
   );
 };

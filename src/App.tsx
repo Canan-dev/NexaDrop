@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Settings,
   Download,
-  QrCode,
   Upload,
   FolderUp,
   Check,
@@ -25,13 +24,13 @@ import {
   loadSettings,
   persistProfile,
   saveHistory,
+  saveProfileSyncToLocalStorage,
   saveSettings
 } from './lib/storage';
 import { formatBytes, formatSpeed, generateThumbnailFromFile, playChime } from './lib/format';
 import { WebRtcTransferManager } from './lib/webrtc';
 import { Avatar } from './components/Avatar';
 import { ProfileEditorModal } from './components/ProfileEditorModal';
-import { SyncProfileModal } from './components/SyncProfileModal';
 import { IncomingOfferModal } from './components/IncomingOfferModal';
 import { SettingsDrawer } from './components/SettingsDrawer';
 
@@ -53,7 +52,6 @@ export const App: React.FC = () => {
 
   // UI modals & drawers
   const [showProfileEditor, setShowProfileEditor] = useState(false);
-  const [showSyncModal, setShowSyncModal] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
   const [dragTargetPeerId, setDragTargetPeerId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -390,36 +388,6 @@ export const App: React.FC = () => {
       const loaded = await loadPersistedProfile();
       setProfile(loaded);
 
-      // Check for QR profile sync parameter ?sync=XXXXXX
-      const params = new URLSearchParams(window.location.search);
-      const syncPin = params.get('sync');
-      if (syncPin && /^\d{6}$/.test(syncPin)) {
-        try {
-          const res = await fetch('/api/sync/claim', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ pin: syncPin, claimerId: loaded.id })
-          });
-          if (res.ok) {
-            const data = await res.json();
-            const syncedIds = data.sourcePeerId
-              ? Array.from(new Set([...loaded.syncedDeviceIds, data.sourcePeerId]))
-              : loaded.syncedDeviceIds;
-            const merged: UserProfile = {
-              ...loaded,
-              name: data.profile.name || loaded.name,
-              phone: data.profile.phone || '',
-              photo: data.profile.photo || loaded.photo,
-              syncedDeviceIds: syncedIds
-            };
-            setProfile(merged);
-            await persistProfile(merged);
-            showToast(`Profile synced from ${merged.name}!`);
-          }
-        } catch {}
-        window.history.replaceState({}, document.title, window.location.pathname);
-      }
-
       if (window.nexaElectron) {
         try {
           const sys = await window.nexaElectron.getSystemInfo();
@@ -491,21 +459,6 @@ export const App: React.FC = () => {
           case 'peer:registered':
           case 'peers:update': {
             if (Array.isArray(msg.peers)) setPeers(msg.peers);
-            break;
-          }
-
-          case 'sync:linked': {
-            if (msg.linkedPeerId && profileRef.current) {
-              const updated: UserProfile = {
-                ...profileRef.current,
-                syncedDeviceIds: Array.from(
-                  new Set([...profileRef.current.syncedDeviceIds, msg.linkedPeerId])
-                )
-              };
-              setProfile(updated);
-              await persistProfile(updated);
-              showToast('Device linked for profile sync!');
-            }
             break;
           }
 
@@ -649,10 +602,11 @@ export const App: React.FC = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [Boolean(profile), isElectron, tcpPort, localIps.join(',')]);
 
-  // Save profile edits & broadcast immediately to nearby peers
-  const handleSaveProfile = async (updated: UserProfile) => {
+  // Save profile edits synchronously to localStorage + UI, broadcast immediately, then persist to IndexedDB/Electron
+  const handleSaveProfile = (updated: UserProfile) => {
+    profileRef.current = updated;
     setProfile(updated);
-    await persistProfile(updated);
+    saveProfileSyncToLocalStorage(updated);
     sendWs({
       type: 'peer:update',
       profile: {
@@ -661,7 +615,8 @@ export const App: React.FC = () => {
         localIps: isElectron ? localIps : []
       }
     });
-    showToast('Profile saved & broadcast to radar');
+    persistProfile(updated).catch(() => {});
+    showToast('Profile saved');
   };
 
   // Send metadata-only offer to a target peer (zero bytes transmitted until accepted!)
@@ -834,11 +789,6 @@ export const App: React.FC = () => {
               <span className="btn-label">Install App</span>
             </button>
           )}
-
-          <button className="glass-pill icon-btn" onClick={() => setShowSyncModal(true)}>
-            <QrCode size={15} />
-            <span className="btn-label">Sync Profile</span>
-          </button>
 
           <button className="glass-pill icon-btn" onClick={() => setShowSettings(true)}>
             <Settings size={15} />
@@ -1109,27 +1059,6 @@ export const App: React.FC = () => {
           profile={profile}
           onSave={handleSaveProfile}
           onClose={() => setShowProfileEditor(false)}
-          onOpenSync={() => setShowSyncModal(true)}
-        />
-      )}
-
-      {/* Sync Profile QR / PIN Modal */}
-      {showSyncModal && profile && (
-        <SyncProfileModal
-          profile={profile}
-          onClose={() => setShowSyncModal(false)}
-          onApplySyncedProfile={(incoming, sourcePeerId) => {
-            const updated: UserProfile = {
-              ...profile,
-              name: incoming.name || profile.name,
-              phone: incoming.phone || '',
-              photo: incoming.photo || profile.photo,
-              syncedDeviceIds: sourcePeerId
-                ? Array.from(new Set([...profile.syncedDeviceIds, sourcePeerId]))
-                : profile.syncedDeviceIds
-            };
-            handleSaveProfile(updated);
-          }}
         />
       )}
 

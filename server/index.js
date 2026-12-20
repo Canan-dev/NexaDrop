@@ -24,11 +24,6 @@ export function getLocalAddresses() {
   return ips;
 }
 
-function generatePin() {
-  const num = crypto.randomInt(0, 1000000);
-  return String(num).padStart(6, '0');
-}
-
 function sanitizeProfile(profile = {}) {
   return {
     id: typeof profile.id === 'string' && profile.id.length <= 128 ? profile.id : crypto.randomUUID(),
@@ -65,15 +60,11 @@ export function startServer(options = {}) {
 
   // In-memory state
   const peers = new Map(); // peerId -> { ws, profile, remoteIp, connectedAt }
-  const syncTokens = new Map(); // pin -> { profile, sourcePeerId, createdAt, expiresAt }
   const activeOffers = new Map(); // offerId -> { senderId, receiverId, status, createdAt }
 
-  // Prune expired sync PINs every 30s
+  // Prune stale offers every 30s
   const cleanupTimer = setInterval(() => {
     const now = Date.now();
-    for (const [pin, entry] of syncTokens.entries()) {
-      if (entry.expiresAt <= now) syncTokens.delete(pin);
-    }
     for (const [offerId, offer] of activeOffers.entries()) {
       if (now - offer.createdAt > 10 * 60 * 1000) activeOffers.delete(offerId);
     }
@@ -95,64 +86,6 @@ export function startServer(options = {}) {
       urls,
       primaryUrl: urls[0] || `http://localhost:${actualPort}`,
       peerCount: peers.size
-    });
-  });
-
-  // Create a 6-digit PIN + QR token for "Sync Profile to Another Device"
-  app.post('/api/sync/create', (req, res) => {
-    const profile = sanitizeProfile(req.body?.profile || {});
-    let pin = generatePin();
-    let tries = 0;
-    while (syncTokens.has(pin) && tries < 10) {
-      pin = generatePin();
-      tries++;
-    }
-    const expiresAt = Date.now() + 5 * 60 * 1000; // 5 minutes
-    syncTokens.set(pin, {
-      profile: {
-        id: profile.id,
-        name: profile.name,
-        phone: profile.phone,
-        photo: profile.photo
-      },
-      sourcePeerId: profile.id,
-      createdAt: Date.now(),
-      expiresAt
-    });
-    const addresses = getLocalAddresses();
-    const primaryBase = addresses[0]
-      ? `http://${addresses[0].address}:${actualPort}`
-      : `http://localhost:${actualPort}`;
-    res.json({
-      pin,
-      expiresAt,
-      syncUrl: `${primaryBase}/?sync=${pin}`
-    });
-  });
-
-  // Claim a 6-digit PIN to mirror Name, Phone, and Photo to a guest device
-  app.post('/api/sync/claim', (req, res) => {
-    const pin = String(req.body?.pin || '').replace(/\D/g, '');
-    if (pin.length !== 6) {
-      return res.status(400).json({ error: 'Please enter a valid 6-digit PIN.' });
-    }
-    const entry = syncTokens.get(pin);
-    if (!entry || entry.expiresAt <= Date.now()) {
-      syncTokens.delete(pin);
-      return res.status(404).json({ error: 'PIN expired or not found. Generate a new code.' });
-    }
-    const claimerId = typeof req.body?.claimerId === 'string' ? req.body.claimerId : null;
-    // Notify the source device that a new device synced with it
-    if (entry.sourcePeerId && claimerId && peers.has(entry.sourcePeerId)) {
-      const sourcePeer = peers.get(entry.sourcePeerId);
-      sendJson(sourcePeer.ws, {
-        type: 'sync:linked',
-        linkedPeerId: claimerId
-      });
-    }
-    res.json({
-      profile: entry.profile,
-      sourcePeerId: entry.sourcePeerId
     });
   });
 
