@@ -5,7 +5,8 @@ import {
   Check,
   X,
   Share,
-  PlusSquare
+  PlusSquare,
+  Search
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -113,6 +114,7 @@ export const App: React.FC = () => {
   const [dragTargetPeerId, setDragTargetPeerId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [updateNotice, setUpdateNotice] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
 
   // Consent Gate & Transfer State
   const [incomingOffer, setIncomingOffer] = useState<TransferOffer | null>(null);
@@ -785,6 +787,22 @@ export const App: React.FC = () => {
             await webrtcRef.current?.handleIce(msg.offerId, msg.candidate);
             break;
           }
+          case 'relay:start': {
+            webrtcRef.current?.handleRelayStart(msg);
+            break;
+          }
+          case 'relay:chunk': {
+            webrtcRef.current?.handleRelayChunk(msg);
+            break;
+          }
+          case 'relay:file-end': {
+            webrtcRef.current?.handleRelayFileEnd(msg);
+            break;
+          }
+          case 'relay:done': {
+            webrtcRef.current?.handleRelayDone(msg);
+            break;
+          }
         }
       };
 
@@ -840,12 +858,30 @@ export const App: React.FC = () => {
     }
     const versionTimer = window.setInterval(checkVersion, 5000);
 
+    // 8-second heartbeat so phones switching Wi-Fi ↔ mobile data stay visible immediately
+    const pingTimer = window.setInterval(() => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+        } catch {}
+      } else if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        if (reconnectTimer) window.clearTimeout(reconnectTimer);
+        connect();
+      }
+    }, 8000);
+
+    window.addEventListener('pageshow', handleResume);
     window.addEventListener('focus', handleResume);
+    window.addEventListener('online', handleResume);
     document.addEventListener('visibilitychange', handleResume);
     return () => {
       closedByUs = true;
       window.clearInterval(versionTimer);
+      window.clearInterval(pingTimer);
+      window.removeEventListener('pageshow', handleResume);
       window.removeEventListener('focus', handleResume);
+      window.removeEventListener('online', handleResume);
       document.removeEventListener('visibilitychange', handleResume);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
@@ -991,6 +1027,18 @@ export const App: React.FC = () => {
     showToast(`Save folder set to ${chosen}`);
   };
 
+  const showPeerSearch = peers.length >= 6;
+  const filteredPeers = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q || !showPeerSearch) return peers;
+    return peers.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.phone || '').toLowerCase().includes(q) ||
+        (p.deviceName || '').toLowerCase().includes(q)
+    );
+  }, [peers, searchQuery, showPeerSearch]);
+
   const peerListLabel = useMemo(() => {
     if (peers.length === 0) return 'Looking for nearby devices…';
     return `${peers.length} nearby ${peers.length === 1 ? 'device' : 'devices'} · Tap an avatar to send`;
@@ -1059,9 +1107,34 @@ export const App: React.FC = () => {
         <section className="peers-zone">
           <div className="glass-panel radar-hint">{peerListLabel}</div>
 
+          {showPeerSearch && (
+            <div className="peer-search-wrap">
+              <Search size={15} className="peer-search-icon" />
+              <input
+                type="search"
+                className="peer-search-input"
+                placeholder="Search name or phone..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                autoComplete="off"
+                spellCheck={false}
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  className="peer-search-clear"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear search"
+                >
+                  <X size={13} />
+                </button>
+              )}
+            </div>
+          )}
+
           {peers.length > 0 && (
-            <div className="peers-grid">
-              {peers.map((peer) => {
+            <div className={`peers-grid ${showPeerSearch ? 'scrollable' : ''}`}>
+              {filteredPeers.map((peer) => {
                 const tx = peerTransfers[peer.id];
                 const isProgressActive =
                   tx && (tx.status === 'sending' || tx.status === 'receiving');

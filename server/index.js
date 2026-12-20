@@ -24,24 +24,11 @@ export function getLocalAddresses() {
   return ips;
 }
 
-export function normalizeRoom(rawIp = '') {
-  const ip = String(rawIp || '').replace(/^::ffff:/, '').trim().toLowerCase();
-  if (
-    !ip ||
-    ip === '127.0.0.1' ||
-    ip === '::1' ||
-    ip === 'localhost' ||
-    ip.startsWith('192.168.') ||
-    ip.startsWith('10.') ||
-    /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip) ||
-    ip.startsWith('169.254.') ||
-    ip.startsWith('fe80:') ||
-    ip.startsWith('fc') ||
-    ip.startsWith('fd')
-  ) {
-    return 'lan-default';
-  }
-  return ip;
+export const UNIFIED_ROOM = 'nexadrop-live';
+
+export function normalizeRoom() {
+  // Unified room so devices on Wi-Fi and mobile data see each other immediately
+  return UNIFIED_ROOM;
 }
 
 function sanitizeProfile(profile = {}) {
@@ -202,7 +189,7 @@ export function startServer(options = {}) {
   });
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 2 * 1024 * 1024 });
+  const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 4 * 1024 * 1024 });
 
   function sendJson(ws, payload) {
     if (ws && ws.readyState === WebSocket.OPEN) {
@@ -214,7 +201,7 @@ export function startServer(options = {}) {
     }
   }
 
-  function buildPeerList(excludeId, room = 'lan-default') {
+  function buildPeerList(excludeId, room = UNIFIED_ROOM) {
     const list = [];
     for (const [id, peer] of peers.entries()) {
       if (id === excludeId) continue;
@@ -229,7 +216,7 @@ export function startServer(options = {}) {
     return list;
   }
 
-  function broadcastPeers(room = 'lan-default', excludeId = null) {
+  function broadcastPeers(room = UNIFIED_ROOM, excludeId = null) {
     for (const [id, peer] of peers.entries()) {
       if (peer.room !== room) continue;
       if (excludeId && id === excludeId) continue;
@@ -465,7 +452,24 @@ export function startServer(options = {}) {
           break;
         }
 
+        // Seamless WebSocket relay fallback for restrictive mobile carrier NATs
+        case 'relay:start':
+        case 'relay:chunk':
+        case 'relay:file-end':
+        case 'relay:done': {
+          if (!currentPeerId) return;
+          const target = peers.get(msg.targetId);
+          if (target) {
+            sendJson(target.ws, {
+              ...msg,
+              fromId: currentPeerId
+            });
+          }
+          break;
+        }
+
         case 'ping': {
+          ws.isAlive = true;
           sendJson(ws, { type: 'pong', ts: Date.now() });
           break;
         }
@@ -483,14 +487,16 @@ export function startServer(options = {}) {
     });
   });
 
-  // Heartbeat to prune dead sockets
+  // Fast 8-second heartbeat to prune dead sockets when phones switch Wi-Fi ↔ mobile data
   const heartbeat = setInterval(() => {
+    let pruned = false;
     for (const [id, peer] of peers.entries()) {
       if (!peer.ws.isAlive) {
         try {
           peer.ws.terminate();
         } catch {}
         peers.delete(id);
+        pruned = true;
         continue;
       }
       peer.ws.isAlive = false;
@@ -498,7 +504,8 @@ export function startServer(options = {}) {
         peer.ws.ping();
       } catch {}
     }
-  }, 25000);
+    if (pruned) broadcastPeers(UNIFIED_ROOM);
+  }, 8000);
   heartbeat.unref?.();
 
   return new Promise((resolve, reject) => {
