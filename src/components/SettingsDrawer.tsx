@@ -2,9 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   X,
   Shield,
-  FolderOpen,
   Bluetooth,
-  Download,
   Flame
 } from 'lucide-react';
 import type { AppSettings } from '../types';
@@ -22,11 +20,7 @@ interface SettingsDrawerProps {
 export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   settings,
   onChangeSettings,
-  downloadDir,
-  onChooseDownloadDir,
-  onClose,
-  canInstallPwa,
-  onInstallPwa
+  onClose
 }) => {
   const isElectron = Boolean(window.nexaElectron?.isElectron);
 
@@ -103,26 +97,6 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
               onClick={() => onChangeSettings({ ...settings, soundEnabled: !settings.soundEnabled })}
             />
           </div>
-        </div>
-
-        {/* Save Folder */}
-        <div className="setting-card">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, color: '#70f092' }}>
-            <FolderOpen size={14} /> DOWNLOADS FOLDER
-          </div>
-          <p style={{ fontSize: 12, color: 'var(--text-secondary)', wordBreak: 'break-all' }}>
-            {isElectron ? downloadDir || 'System Downloads folder' : 'Browser default Downloads folder'}
-          </p>
-          {isElectron && (
-            <button className="glass-btn" style={{ padding: '8px 12px', fontSize: 12.5 }} onClick={onChooseDownloadDir}>
-              Choose Custom Folder…
-            </button>
-          )}
-          {canInstallPwa && (
-            <button className="glass-btn primary" onClick={onInstallPwa}>
-              <Download size={15} /> Install NexaDrop PWA
-            </button>
-          )}
         </div>
 
         {/* Electron Native High-Speed Engine Controls */}
