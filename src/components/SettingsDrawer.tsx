@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   X,
   Shield,
+  Volume2,
   Bluetooth,
   Flame
 } from 'lucide-react';
@@ -23,6 +24,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onClose
 }) => {
   const isElectron = Boolean(window.nexaElectron?.isElectron);
+  const [closing, setClosing] = useState(false);
 
   // Native Electron statuses
   const [fwStatus, setFwStatus] = useState<any>(null);
@@ -38,6 +40,14 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
     window.nexaElectron?.getBleStatus().then(setBleStatus).catch(() => {});
     window.nexaElectron?.getTcpStatus().then(setTcpStatus).catch(() => {});
   }, [isElectron]);
+
+  const handleClose = useCallback(() => {
+    if (closing) return;
+    setClosing(true);
+    window.setTimeout(() => {
+      onClose();
+    }, 220);
+  }, [closing, onClose]);
 
   const handleAddFirewall = async () => {
     if (!window.nexaElectron) return;
@@ -57,43 +67,70 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   };
 
   return (
-    <div className="drawer-backdrop" onClick={onClose}>
-      <aside className="settings-drawer" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-header">
+    <div
+      className={`drawer-backdrop ${closing ? 'closing' : ''}`}
+      onClick={handleClose}
+    >
+      <aside
+        className={`settings-drawer ${closing ? 'closing' : ''}`}
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label="Settings"
+      >
+        <div className="sheet-grabber" aria-hidden="true" />
+
+        <div className="modal-header sheet-header">
           <h3>Settings</h3>
-          <button className="close-circle" onClick={onClose} aria-label="Close">
+          <button
+            className="close-circle sheet-close-btn"
+            onClick={handleClose}
+            aria-label="Close"
+          >
             <X size={16} />
           </button>
         </div>
 
-        {/* Receiver Consent Gate */}
-        <div className="setting-card">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, fontWeight: 700, color: '#8cc5ff' }}>
-            <Shield size={14} /> RECEIVER CONSENT GATE
-          </div>
-          <div className="setting-row">
-            <div>
-              <h4>Always ask before receiving</h4>
-              <p>
-                {settings.alwaysAsk
-                  ? 'Strict mode ON — every sender must be manually Accepted before any bytes transfer.'
-                  : 'Auto-accept ON for trusted devices. New senders still require manual Accept.'}
-              </p>
+        {/* Grouped iOS Liquid Glass Settings Rows */}
+        <div className="ios-settings-group">
+          <div className="ios-settings-row">
+            <div className="ios-settings-row-left">
+              <div className="ios-row-icon blue">
+                <Shield size={17} />
+              </div>
+              <div className="ios-row-copy">
+                <h4>Always Ask Before Receiving</h4>
+                <p>Require Accept before saving files</p>
+              </div>
             </div>
             <button
+              type="button"
               className={`ios-switch ${settings.alwaysAsk ? 'on' : ''}`}
-              aria-label="Always ask before receiving"
+              role="switch"
+              aria-checked={settings.alwaysAsk}
+              aria-label="Always Ask Before Receiving"
               onClick={() => onChangeSettings({ ...settings, alwaysAsk: !settings.alwaysAsk })}
             />
           </div>
-          <div className="setting-row" style={{ paddingTop: 4 }}>
-            <div>
-              <h4>Chime sound effects</h4>
-              <p>Play subtle tones on offer, decline & complete</p>
+
+          <div className="ios-settings-divider" />
+
+          <div className="ios-settings-row">
+            <div className="ios-settings-row-left">
+              <div className="ios-row-icon indigo">
+                <Volume2 size={17} />
+              </div>
+              <div className="ios-row-copy">
+                <h4>Sound Effects</h4>
+                <p>Play chime on incoming drops</p>
+              </div>
             </div>
             <button
+              type="button"
               className={`ios-switch ${settings.soundEnabled ? 'on' : ''}`}
-              aria-label="Sound effects"
+              role="switch"
+              aria-checked={settings.soundEnabled}
+              aria-label="Sound Effects"
               onClick={() => onChangeSettings({ ...settings, soundEnabled: !settings.soundEnabled })}
             />
           </div>
