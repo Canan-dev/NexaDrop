@@ -2,6 +2,7 @@ const { execFile } = require('node:child_process');
 const os = require('node:os');
 
 const RULE_NAME = 'NexaDrop High-Speed TCP 55443';
+const WEB_RULE_NAME = 'NexaDrop Web & Radar Port 3000';
 
 function runExec(cmd, args, timeout = 10000) {
   return new Promise((resolve) => {
@@ -16,51 +17,70 @@ function runExec(cmd, args, timeout = 10000) {
   });
 }
 
-async function checkFirewallRule(port = 55443) {
+async function checkFirewallRule(port = 55443, webPort = 3000) {
   if (os.platform() !== 'win32') {
     return { supported: false, enabled: true, message: 'Firewall rule helper is Windows-only.' };
   }
-  const res = await runExec('netsh', [
-    'advfirewall',
-    'firewall',
-    'show',
-    'rule',
-    `name=${RULE_NAME}`
+  const [tcpRes, webRes] = await Promise.all([
+    runExec('netsh', ['advfirewall', 'firewall', 'show', 'rule', `name=${RULE_NAME}`]),
+    runExec('netsh', ['advfirewall', 'firewall', 'show', 'rule', `name=${WEB_RULE_NAME}`])
   ]);
-  const enabled = res.ok && res.stdout.includes(String(port));
+  const tcpEnabled = tcpRes.ok && tcpRes.stdout.includes(String(port));
+  const webEnabled = webRes.ok && webRes.stdout.includes(String(webPort));
+  const enabled = tcpEnabled && webEnabled;
   return {
     supported: true,
     enabled,
-    ruleName: RULE_NAME,
+    tcpEnabled,
+    webEnabled,
+    ruleName: `${WEB_RULE_NAME}, ${RULE_NAME}`,
     port,
-    message: enabled ? `Inbound TCP port ${port} is open.` : `Rule not yet added for TCP port ${port}.`
+    webPort,
+    message: enabled
+      ? `Inbound TCP ports ${webPort} and ${port} are open.`
+      : `Allow ports ${webPort} (radar/web) & ${port} (TCP stream) in Windows Firewall.`
   };
 }
 
-async function addFirewallRule(port = 55443) {
+async function addFirewallRule(port = 55443, webPort = 3000) {
   if (os.platform() !== 'win32') {
     return { ok: false, message: 'Firewall rule helper is Windows-only.' };
   }
-  const res = await runExec('netsh', [
-    'advfirewall',
-    'firewall',
-    'add',
-    'rule',
-    `name=${RULE_NAME}`,
-    'dir=in',
-    'action=allow',
-    'protocol=TCP',
-    `localport=${port}`,
-    'profile=private,domain'
+  const [webRes, tcpRes] = await Promise.all([
+    runExec('netsh', [
+      'advfirewall',
+      'firewall',
+      'add',
+      'rule',
+      `name=${WEB_RULE_NAME}`,
+      'dir=in',
+      'action=allow',
+      'protocol=TCP',
+      `localport=${webPort}`,
+      'profile=private,domain'
+    ]),
+    runExec('netsh', [
+      'advfirewall',
+      'firewall',
+      'add',
+      'rule',
+      `name=${RULE_NAME}`,
+      'dir=in',
+      'action=allow',
+      'protocol=TCP',
+      `localport=${port}`,
+      'profile=private,domain'
+    ])
   ]);
-  if (res.ok) {
-    return { ok: true, enabled: true, message: `Firewall rule added for TCP port ${port}.` };
+  if (webRes.ok && tcpRes.ok) {
+    return { ok: true, enabled: true, message: `Firewall rules added for TCP ports ${webPort} and ${port}.` };
   }
+  const combined = `${webRes.stdout} ${webRes.stderr} ${webRes.error} ${tcpRes.stdout} ${tcpRes.stderr} ${tcpRes.error}`;
   return {
     ok: false,
     enabled: false,
-    needsAdmin: /elevation|administrator|access is denied/i.test(`${res.stdout} ${res.stderr} ${res.error}`),
-    message: 'Administrator permission required to add the Windows Firewall rule. Run NexaDrop as Administrator once to enable port 55443.'
+    needsAdmin: /elevation|administrator|access is denied/i.test(combined),
+    message: `Administrator permission required to add Windows Firewall rules for ports ${webPort} and ${port}. Run NexaDrop as Administrator once.`
   };
 }
 

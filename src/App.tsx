@@ -594,8 +594,31 @@ export const App: React.FC = () => {
     };
 
     connect();
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== 'visible') return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        if (reconnectTimer) window.clearTimeout(reconnectTimer);
+        connect();
+      } else if (ws.readyState === WebSocket.OPEN && profileRef.current) {
+        ws.send(
+          JSON.stringify({
+            type: 'peer:announce',
+            profile: {
+              ...profileRef.current,
+              tcpPort: isElectron ? tcpPort : null,
+              localIps: isElectron ? localIps : []
+            }
+          })
+        );
+      }
+    };
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
       closedByUs = true;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
       wsRef.current?.close();
     };
@@ -773,7 +796,6 @@ export const App: React.FC = () => {
           <img src="./icon.svg" alt="NexaDrop" className="brand-icon" />
           <div className="brand-text">
             <h1>NexaDrop</h1>
-            <span>by Nexa Tech · {isElectron ? 'Desktop TCP Engine' : 'Chrome Web / PWA'}</span>
           </div>
         </div>
 

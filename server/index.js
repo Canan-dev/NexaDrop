@@ -24,6 +24,26 @@ export function getLocalAddresses() {
   return ips;
 }
 
+export function normalizeRoom(rawIp = '') {
+  const ip = String(rawIp || '').replace(/^::ffff:/, '').trim().toLowerCase();
+  if (
+    !ip ||
+    ip === '127.0.0.1' ||
+    ip === '::1' ||
+    ip === 'localhost' ||
+    ip.startsWith('192.168.') ||
+    ip.startsWith('10.') ||
+    /^172\.(1[6-9]|2\d|3[0-1])\./.test(ip) ||
+    ip.startsWith('169.254.') ||
+    ip.startsWith('fe80:') ||
+    ip.startsWith('fc') ||
+    ip.startsWith('fd')
+  ) {
+    return 'lan-default';
+  }
+  return ip;
+}
+
 function sanitizeProfile(profile = {}) {
   return {
     id: typeof profile.id === 'string' && profile.id.length <= 128 ? profile.id : crypto.randomUUID(),
@@ -124,12 +144,14 @@ export function startServer(options = {}) {
     }
   }
 
-  function buildPeerList(excludeId) {
+  function buildPeerList(excludeId, room = 'lan-default') {
     const list = [];
     for (const [id, peer] of peers.entries()) {
       if (id === excludeId) continue;
+      if (peer.room !== room) continue;
       list.push({
         ...peer.profile,
+        room: peer.room,
         remoteIp: peer.remoteIp,
         connectedAt: peer.connectedAt
       });
@@ -137,11 +159,13 @@ export function startServer(options = {}) {
     return list;
   }
 
-  function broadcastPeers() {
+  function broadcastPeers(room = 'lan-default') {
     for (const [id, peer] of peers.entries()) {
+      if (peer.room !== room) continue;
       sendJson(peer.ws, {
         type: 'peers:update',
-        peers: buildPeerList(id)
+        room,
+        peers: buildPeerList(id, room)
       });
     }
   }
@@ -149,6 +173,7 @@ export function startServer(options = {}) {
   wss.on('connection', (ws, req) => {
     const remoteIpRaw = req.socket.remoteAddress || '';
     const remoteIp = remoteIpRaw.replace(/^::ffff:/, '');
+    const room = normalizeRoom(remoteIp);
     let currentPeerId = null;
 
     ws.isAlive = true;
@@ -179,20 +204,22 @@ export function startServer(options = {}) {
           peers.set(currentPeerId, {
             ws,
             profile,
+            room,
             remoteIp,
             connectedAt: existing?.connectedAt || Date.now()
           });
           sendJson(ws, {
             type: 'peer:registered',
             peerId: currentPeerId,
-            peers: buildPeerList(currentPeerId),
+            room,
+            peers: buildPeerList(currentPeerId, room),
             serverInfo: {
               port: actualPort,
               tcpPort,
               addresses: getLocalAddresses()
             }
           });
-          broadcastPeers();
+          broadcastPeers(room);
           break;
         }
 
@@ -200,7 +227,14 @@ export function startServer(options = {}) {
           if (!currentPeerId || !peers.has(currentPeerId)) return;
           const entry = peers.get(currentPeerId);
           entry.profile = sanitizeProfile({ ...entry.profile, ...(msg.profile || {}), id: currentPeerId });
-          broadcastPeers();
+          broadcastPeers(entry.room);
+          break;
+        }
+
+        case 'peer:refresh': {
+          if (!currentPeerId || !peers.has(currentPeerId)) return;
+          const entry = peers.get(currentPeerId);
+          broadcastPeers(entry.room);
           break;
         }
 
@@ -370,7 +404,7 @@ export function startServer(options = {}) {
         const entry = peers.get(currentPeerId);
         if (entry && entry.ws === ws) {
           peers.delete(currentPeerId);
-          broadcastPeers();
+          broadcastPeers(entry.room);
         }
       }
     });
