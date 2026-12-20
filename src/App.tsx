@@ -83,7 +83,6 @@ export const App: React.FC = () => {
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
   const [, setHistory] = useState<TransferHistoryItem[]>(() => loadHistory());
   const [peers, setPeers] = useState<PeerInfo[]>(() => bootstrapPeers || []);
-  const [connected, setConnected] = useState(() => bootstrapWs?.readyState === WebSocket.OPEN);
   const [downloadDir, setDownloadDir] = useState('Downloads folder');
   const [localIps, setLocalIps] = useState<string[]>([]);
   const [tcpPort, setTcpPort] = useState<number>(55443);
@@ -592,12 +591,10 @@ export const App: React.FC = () => {
       wsRef.current = ws;
 
       if (ws.readyState === WebSocket.OPEN) {
-        setConnected(true);
         if (bootstrapPeers) setPeers(bootstrapPeers);
       }
 
       ws.onopen = () => {
-        setConnected(true);
         sendJoin(ws);
       };
 
@@ -747,7 +744,6 @@ export const App: React.FC = () => {
       };
 
       ws.onclose = () => {
-        setConnected(false);
         if (!closedByUs) {
           reconnectTimer = window.setTimeout(connect, 1800);
         }
@@ -961,11 +957,6 @@ export const App: React.FC = () => {
         </div>
 
         <div className="header-actions">
-          <span className={`mode-badge ${connected ? '' : 'offline'}`}>
-            <span className="status-dot" />
-            {connected ? (isElectron ? `Radar · TCP ${tcpPort}` : 'Radar Live') : 'Reconnecting'}
-          </span>
-
           {deferredInstallPrompt && (
             <button className="glass-pill icon-btn primary" onClick={handleInstallPwa}>
               <Download size={15} />
