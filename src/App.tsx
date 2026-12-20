@@ -3,7 +3,9 @@ import {
   Settings,
   Download,
   Check,
-  X
+  X,
+  Share,
+  PlusSquare
 } from 'lucide-react';
 import type {
   AppSettings,
@@ -76,6 +78,24 @@ try {
   }
 } catch {}
 
+const checkIsStandalone = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.matchMedia('(display-mode: standalone)').matches ||
+    (window.navigator as Navigator & { standalone?: boolean }).standalone === true
+  );
+};
+
+const checkIsIosSafari = (): boolean => {
+  if (typeof window === 'undefined') return false;
+  const ua = window.navigator.userAgent;
+  const isIos =
+    /iPhone|iPad|iPod/i.test(ua) ||
+    (window.navigator.platform === 'MacIntel' && window.navigator.maxTouchPoints > 1);
+  const isOtherBrowser = /CriOS|FxiOS|EdgiOS|OPiOS|DuckDuckGo/i.test(ua);
+  return isIos && !isOtherBrowser && !checkIsStandalone();
+};
+
 export const App: React.FC = () => {
   const isElectron = Boolean(window.nexaElectron?.isElectron);
 
@@ -108,8 +128,11 @@ export const App: React.FC = () => {
     peerId: string;
   } | null>(null);
 
-  // PWA install prompt
+  // PWA install prompt & smart detection
   const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<any>(null);
+  const [isInstalled, setIsInstalled] = useState<boolean>(() => checkIsStandalone());
+  const [isIosSafari] = useState<boolean>(() => checkIsIosSafari());
+  const [showIosInstallModal, setShowIosInstallModal] = useState(false);
 
   // Mutable refs for event callbacks
   const wsRef = useRef<WebSocket | null>(null);
@@ -560,14 +583,36 @@ export const App: React.FC = () => {
     })();
   }, [isElectron, sendWs]);
 
-  // PWA install prompt listener
+  // PWA install prompt & installed state listeners
   useEffect(() => {
-    const handler = (e: any) => {
-      e.preventDefault();
-      setDeferredInstallPrompt(e);
+    const standaloneQuery = window.matchMedia('(display-mode: standalone)');
+    const handleStandaloneChange = () => {
+      if (checkIsStandalone()) {
+        setIsInstalled(true);
+        setDeferredInstallPrompt(null);
+        setShowIosInstallModal(false);
+      }
     };
-    window.addEventListener('beforeinstallprompt', handler);
-    return () => window.removeEventListener('beforeinstallprompt', handler);
+    const handleBeforeInstall = (e: any) => {
+      e.preventDefault();
+      if (!checkIsStandalone()) {
+        setDeferredInstallPrompt(e);
+      }
+    };
+    const handleAppInstalled = () => {
+      setIsInstalled(true);
+      setDeferredInstallPrompt(null);
+      setShowIosInstallModal(false);
+    };
+
+    window.addEventListener('beforeinstallprompt', handleBeforeInstall);
+    window.addEventListener('appinstalled', handleAppInstalled);
+    standaloneQuery.addEventListener?.('change', handleStandaloneChange);
+    return () => {
+      window.removeEventListener('beforeinstallprompt', handleBeforeInstall);
+      window.removeEventListener('appinstalled', handleAppInstalled);
+      standaloneQuery.removeEventListener?.('change', handleStandaloneChange);
+    };
   }, []);
 
   // Attach handlers to bootstrap WebSocket immediately (or open a new one) for <200ms discovery
@@ -917,11 +962,22 @@ export const App: React.FC = () => {
   };
 
   const handleInstallPwa = async () => {
-    if (!deferredInstallPrompt) return;
-    deferredInstallPrompt.prompt();
-    await deferredInstallPrompt.userChoice;
-    setDeferredInstallPrompt(null);
+    if (isInstalled) return;
+    if (deferredInstallPrompt) {
+      deferredInstallPrompt.prompt();
+      const choice = await deferredInstallPrompt.userChoice;
+      if (choice?.outcome === 'accepted') {
+        setIsInstalled(true);
+      }
+      setDeferredInstallPrompt(null);
+      return;
+    }
+    if (isIosSafari) {
+      setShowIosInstallModal(true);
+    }
   };
+
+  const canShowInstallBtn = !isInstalled && !isElectron && (Boolean(deferredInstallPrompt) || isIosSafari);
 
   const handleChangeSettings = (next: AppSettings) => {
     setSettings(next);
@@ -957,12 +1013,15 @@ export const App: React.FC = () => {
         </div>
 
         <div className="header-actions">
-          {deferredInstallPrompt && (
-            <button className="glass-pill icon-btn primary" onClick={handleInstallPwa}>
-              <Download size={15} />
-              <span className="btn-label">Install App</span>
-            </button>
-          )}
+          <button
+            className="glass-pill icon-btn primary"
+            onClick={handleInstallPwa}
+            style={{ display: canShowInstallBtn ? 'inline-flex' : 'none' }}
+            aria-label="Install NexaDrop"
+          >
+            <Download size={15} />
+            <span>Install</span>
+          </button>
 
           <button className="glass-pill icon-btn" onClick={() => setShowSettings(true)}>
             <Settings size={15} />
@@ -1213,9 +1272,65 @@ export const App: React.FC = () => {
           downloadDir={downloadDir}
           onChooseDownloadDir={handleChooseDownloadDir}
           onClose={() => setShowSettings(false)}
-          canInstallPwa={Boolean(deferredInstallPrompt)}
+          canInstallPwa={canShowInstallBtn}
           onInstallPwa={handleInstallPwa}
         />
+      )}
+
+      {/* iOS Safari Add to Home Screen Modal */}
+      {showIosInstallModal && (
+        <div className="modal-backdrop" onClick={() => setShowIosInstallModal(false)}>
+          <div
+            className="glass-modal modal-card"
+            onClick={(e) => e.stopPropagation()}
+            style={{ maxWidth: 360 }}
+          >
+            <div className="modal-header">
+              <div>
+                <h3>Install NexaDrop</h3>
+                <p style={{ fontSize: 12.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+                  Add NexaDrop to your iPhone Home Screen
+                </p>
+              </div>
+              <button
+                className="close-circle"
+                onClick={() => setShowIosInstallModal(false)}
+                aria-label="Close"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <div className="ios-install-steps">
+              <div className="ios-install-step">
+                <span className="ios-step-num">1</span>
+                <span className="ios-step-icon">
+                  <Share size={17} />
+                </span>
+                <div className="ios-step-text">
+                  Tap the <strong>Share</strong> icon at the bottom of Safari
+                </div>
+              </div>
+              <div className="ios-install-step">
+                <span className="ios-step-num">2</span>
+                <span className="ios-step-icon">
+                  <PlusSquare size={17} />
+                </span>
+                <div className="ios-step-text">
+                  Tap <strong>&apos;Add to Home Screen&apos;</strong>
+                </div>
+              </div>
+            </div>
+
+            <button
+              className="glass-btn primary"
+              style={{ width: '100%', marginTop: 14 }}
+              onClick={() => setShowIosInstallModal(false)}
+            >
+              Got it
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

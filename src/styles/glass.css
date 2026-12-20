@@ -29,6 +29,7 @@ body,
 #root {
   width: 100%;
   height: 100%;
+  height: 100dvh;
   overflow: hidden;
   background: var(--bg-deep);
   color: var(--text-primary);
@@ -42,6 +43,7 @@ body,
   position: relative;
   width: 100%;
   height: 100%;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -147,7 +149,10 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 16px 24px;
+  padding-top: max(16px, calc(env(safe-area-inset-top) + 12px));
+  padding-left: 20px;
+  padding-right: 20px;
+  padding-bottom: 12px;
   gap: 12px;
 }
 
@@ -231,7 +236,7 @@ body,
   flex-direction: column;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 24px 28px;
+  padding: 8px 20px 0;
   z-index: 5;
   overflow: hidden;
 }
@@ -523,6 +528,7 @@ body,
   flex-direction: column;
   align-items: center;
   gap: 10px;
+  margin-bottom: max(24px, calc(env(safe-area-inset-bottom) + 16px));
 }
 
 .quick-drop-bar {
@@ -1014,9 +1020,63 @@ button,
   100% { opacity: 0; transform: translate(-50%, -8px) scale(0.97); }
 }
 
+/* iOS Install Steps Modal */
+.ios-install-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.ios-install-step {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 16px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+}
+
+.ios-step-num {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12.5px;
+  font-weight: 700;
+  background: linear-gradient(135deg, rgba(10, 132, 255, 0.9), rgba(94, 92, 230, 0.9));
+  color: #fff;
+}
+
+.ios-step-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #8cc5ff;
+}
+
+.ios-step-text {
+  font-size: 13.5px;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
 @media (max-width: 680px) {
   .nexa-header {
-    padding: 12px 14px;
+    padding-top: max(16px, calc(env(safe-area-inset-top) + 12px));
+    padding-left: 20px;
+    padding-right: 20px;
+    padding-bottom: 10px;
   }
   .brand-text span {
     display: none;
