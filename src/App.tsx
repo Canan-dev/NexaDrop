@@ -244,10 +244,10 @@ export const App: React.FC = () => {
         }
       }
 
-      // 3. Show subtle top glass pill notification and fade out
+      // 3. Show subtle frosted pill toast at the top ("NexaDrop updated") for 2.5 seconds
       setUpdateNotice(true);
       if (updateNoticeTimerRef.current) window.clearTimeout(updateNoticeTimerRef.current);
-      updateNoticeTimerRef.current = window.setTimeout(() => setUpdateNotice(false), 3900);
+      updateNoticeTimerRef.current = window.setTimeout(() => setUpdateNotice(false), 2600);
     } catch {
       // Keep active session untouched if offline
     } finally {
@@ -820,10 +820,10 @@ export const App: React.FC = () => {
       }
     };
 
-    // Lightweight 15-second /version check for zero-reload live updates
+    // Lightweight 5-second /version check for zero-reload live updates
     const checkVersion = async () => {
       try {
-        const res = await fetch('/version', { cache: 'no-store' });
+        const res = await fetch('/version?t=' + Date.now(), { cache: 'no-store' });
         if (res.ok) {
           const data = await res.json();
           if (typeof data.version === 'string') {
@@ -838,7 +838,7 @@ export const App: React.FC = () => {
     } else {
       checkVersion();
     }
-    const versionTimer = window.setInterval(checkVersion, 15000);
+    const versionTimer = window.setInterval(checkVersion, 5000);
 
     window.addEventListener('focus', handleResume);
     document.addEventListener('visibilitychange', handleResume);
@@ -1238,7 +1238,7 @@ export const App: React.FC = () => {
       {updateNotice && (
         <div className="update-pill" role="status" aria-live="polite">
           <span className="update-pill-dot" />
-          Updated to latest version
+          NexaDrop updated
         </div>
       )}
 

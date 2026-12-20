@@ -59,13 +59,29 @@ function sanitizeProfile(profile = {}) {
   };
 }
 
+function computeAppVersion(distDir, publicDir) {
+  const hash = crypto.createHash('sha256');
+  hash.update(String(Date.now()));
+  for (const dir of [distDir, publicDir]) {
+    if (!fs.existsSync(dir)) continue;
+    try {
+      const files = ['index.html', 'style.css', 'app.js', 'sw.js'];
+      for (const file of files) {
+        const full = path.join(dir, file);
+        if (fs.existsSync(full)) hash.update(fs.readFileSync(full));
+      }
+    } catch {}
+  }
+  return hash.digest('hex').slice(0, 12);
+}
+
 export function startServer(options = {}) {
-  const APP_VERSION = Date.now().toString();
   const preferredPort = Number(options.port || process.env.PORT || 3000);
   const host = options.host || '0.0.0.0';
   const distDir = options.distDir || path.resolve(__dirname, '../dist');
   const publicDir = options.publicDir || path.resolve(__dirname, '../public');
   const tcpPort = Number(options.tcpPort || process.env.NEXADROP_TCP_PORT || 55443);
+  const APP_VERSION = computeAppVersion(distDir, publicDir);
 
   const app = express();
   app.use(express.json({ limit: '2mb' }));

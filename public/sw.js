@@ -1,4 +1,5 @@
-const CACHE_NAME = 'nexadrop-v2';
+const CACHE_NAME = 'nexadrop-icons-v3';
+const STATIC_ICON_PATHS = new Set(['/icon.svg', '/icon-192.png', '/icon-512.png', '/og-image.png']);
 
 self.addEventListener('install', () => {
   self.skipWaiting();
@@ -24,31 +25,26 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  const isCodeOrHtml =
-    request.mode === 'navigate' ||
-    /\.(html|css|js|mjs)$/i.test(url.pathname) ||
-    url.pathname === '/';
-
-  if (isCodeOrHtml) {
-    // Strictly Network-First for HTML, CSS, and JS so cached files never block updates
+  // Only cache static icons in CacheStorage
+  if (STATIC_ICON_PATHS.has(url.pathname)) {
     event.respondWith(
-      fetch(request, { cache: 'no-store' }).catch(() => caches.match(request))
+      caches.match(request).then(
+        (cached) =>
+          cached ||
+          fetch(request).then((response) => {
+            if (response && response.status === 200 && response.type === 'basic') {
+              const clone = response.clone();
+              caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
+            }
+            return response;
+          })
+      )
     );
     return;
   }
 
-  // Network-First for static assets (icons, manifest, og-image) with cache fallback
-  event.respondWith(
-    fetch(request)
-      .then((response) => {
-        if (response && response.status === 200 && response.type === 'basic') {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(request, clone));
-        }
-        return response;
-      })
-      .catch(() => caches.match(request))
-  );
+  // NEVER cache HTML, CSS, or JS files — strictly fetch from the network
+  event.respondWith(fetch(request, { cache: 'no-store' }));
 });
 
 self.addEventListener('notificationclick', (event) => {

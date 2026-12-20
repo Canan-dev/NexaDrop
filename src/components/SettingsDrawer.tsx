@@ -66,12 +66,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
     <div className="drawer-backdrop" onClick={onClose}>
       <aside className="settings-drawer" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <div>
-            <h3>Settings & Network</h3>
-            <p style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
-              NexaDrop by Nexa Tech
-            </p>
-          </div>
+          <h3>Settings</h3>
           <button className="close-circle" onClick={onClose} aria-label="Close">
             <X size={16} />
           </button>
