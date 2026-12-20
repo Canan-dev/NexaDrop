@@ -983,6 +983,45 @@ button,
   transition: width 0.14s linear;
 }
 
+/* Subtle top glass pill notification for zero-reload live updates */
+.update-pill {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 140;
+  padding: 8px 16px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #e8f5ff;
+  background: rgba(16, 24, 44, 0.72);
+  border: 1px solid rgba(120, 195, 255, 0.38);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35), 0 0 0 1px rgba(255, 255, 255, 0.08) inset;
+  backdrop-filter: blur(22px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  pointer-events: none;
+  animation: updatePillFade 3.8s var(--ease-smooth) forwards;
+}
+
+.update-pill-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #30d158;
+  box-shadow: 0 0 10px rgba(48, 209, 88, 0.85);
+}
+
+@keyframes updatePillFade {
+  0% { opacity: 0; transform: translate(-50%, -10px) scale(0.96); }
+  10% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  80% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -8px) scale(0.97); }
+}
+
 @media (max-width: 680px) {
   .nexa-header {
     padding: 12px 14px;

@@ -43,6 +43,7 @@ const getWsUrl = () => {
 let initialProfile: UserProfile | null = null;
 let bootstrapWs: WebSocket | null = null;
 let bootstrapPeers: PeerInfo[] | null = null;
+let bootstrapVersion: string | null = null;
 
 try {
   if (typeof window !== 'undefined') {
@@ -65,7 +66,9 @@ try {
     bootstrapWs.onmessage = (event) => {
       try {
         const msg = JSON.parse(event.data);
-        if ((msg.type === 'peers' || msg.type === 'peers:update' || msg.type === 'peer:registered') && Array.isArray(msg.peers)) {
+        if (msg.type === 'welcome' && typeof msg.version === 'string') {
+          bootstrapVersion = msg.version;
+        } else if ((msg.type === 'peers' || msg.type === 'peers:update' || msg.type === 'peer:registered') && Array.isArray(msg.peers)) {
           bootstrapPeers = msg.peers;
         }
       } catch {}
@@ -90,6 +93,7 @@ export const App: React.FC = () => {
   const [showSettings, setShowSettings] = useState(false);
   const [dragTargetPeerId, setDragTargetPeerId] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [updateNotice, setUpdateNotice] = useState(false);
 
   // Consent Gate & Transfer State
   const [incomingOffer, setIncomingOffer] = useState<TransferOffer | null>(null);
@@ -122,6 +126,9 @@ export const App: React.FC = () => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const folderInputRef = useRef<HTMLInputElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const currentVersionRef = useRef<string | null>(bootstrapVersion);
+  const updatingRef = useRef(false);
+  const updateNoticeTimerRef = useRef<number | null>(null);
 
   profileRef.current = profile;
   settingsRef.current = settings;
@@ -133,6 +140,97 @@ export const App: React.FC = () => {
     setToast(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  // Zero-reload live update: clear SW caches, swap updated CSS/assets in-place without
+  // reloading the window or cutting active WebSocket/WebRTC connections
+  const handleServerVersion = useCallback(async (newVersion: string) => {
+    if (!newVersion) return;
+    if (!currentVersionRef.current) {
+      currentVersionRef.current = newVersion;
+      return;
+    }
+    if (newVersion === currentVersionRef.current || updatingRef.current) return;
+
+    updatingRef.current = true;
+    const oldVersion = currentVersionRef.current;
+    currentVersionRef.current = newVersion;
+
+    try {
+      // 1. Clear all old Service Worker caches and trigger registration update
+      if ('caches' in window) {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map((reg) => reg.update().catch(() => {})));
+      }
+
+      // 2. Fetch latest index.html with cache-busting query param
+      const res = await fetch(`/index.html?v=${encodeURIComponent(newVersion)}`, {
+        cache: 'no-store'
+      });
+      if (res.ok) {
+        const html = await res.text();
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+
+        // Swap updated stylesheets in-place without FOUC
+        const newLinks = Array.from(doc.querySelectorAll('link[rel="stylesheet"]'));
+        const existingLinks = Array.from(document.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'));
+        const existingHrefs = new Set(existingLinks.map((el) => el.getAttribute('href')?.split('?')[0] || ''));
+
+        const loadedReplacements: HTMLLinkElement[] = [];
+        await Promise.all(
+          newLinks.map(
+            (link) =>
+              new Promise<void>((resolve) => {
+                const rawHref = link.getAttribute('href');
+                if (!rawHref) return resolve();
+                const baseHref = rawHref.split('?')[0];
+                const bustedHref = `${baseHref}?v=${encodeURIComponent(newVersion)}`;
+                const newEl = document.createElement('link');
+                newEl.rel = 'stylesheet';
+                newEl.href = bustedHref;
+                newEl.dataset.nexaLiveCss = newVersion;
+                newEl.onload = () => {
+                  loadedReplacements.push(newEl);
+                  resolve();
+                };
+                newEl.onerror = () => resolve();
+                document.head.appendChild(newEl);
+              })
+          )
+        );
+
+        // Remove superseded stylesheets only after new ones have loaded
+        if (loadedReplacements.length > 0) {
+          for (const oldEl of existingLinks) {
+            const base = oldEl.getAttribute('href')?.split('?')[0] || '';
+            if (base && (existingHrefs.has(base) || oldEl.dataset.nexaLiveCss === oldVersion)) {
+              oldEl.remove();
+            }
+          }
+        }
+
+        // Prefetch latest module bundle with cache-busting param (non-destructive: keeps active WebRTC/WS alive)
+        const moduleScript = doc.querySelector('script[type="module"][src]');
+        const scriptSrc = moduleScript?.getAttribute('src');
+        if (scriptSrc) {
+          const baseSrc = scriptSrc.split('?')[0];
+          fetch(`${baseSrc}?v=${encodeURIComponent(newVersion)}`, { cache: 'no-store' }).catch(() => {});
+        }
+      }
+
+      // 3. Show subtle top glass pill notification and fade out
+      setUpdateNotice(true);
+      if (updateNoticeTimerRef.current) window.clearTimeout(updateNoticeTimerRef.current);
+      updateNoticeTimerRef.current = window.setTimeout(() => setUpdateNotice(false), 3900);
+    } catch {
+      // Keep active session untouched if offline
+    } finally {
+      updatingRef.current = false;
+    }
   }, []);
 
   const appendHistory = useCallback((entry: TransferHistoryItem) => {
@@ -512,6 +610,12 @@ export const App: React.FC = () => {
         }
 
         switch (msg.type) {
+          case 'welcome': {
+            if (typeof msg.version === 'string') {
+              handleServerVersion(msg.version);
+            }
+            break;
+          }
           case 'peers':
           case 'peer:registered':
           case 'peers:update': {
@@ -675,10 +779,31 @@ export const App: React.FC = () => {
       }
     };
 
+    // Lightweight 15-second /version check for zero-reload live updates
+    const checkVersion = async () => {
+      try {
+        const res = await fetch('/version', { cache: 'no-store' });
+        if (res.ok) {
+          const data = await res.json();
+          if (typeof data.version === 'string') {
+            handleServerVersion(data.version);
+          }
+        }
+      } catch {}
+    };
+    if (bootstrapVersion) {
+      handleServerVersion(bootstrapVersion);
+      bootstrapVersion = null;
+    } else {
+      checkVersion();
+    }
+    const versionTimer = window.setInterval(checkVersion, 15000);
+
     window.addEventListener('focus', handleResume);
     document.addEventListener('visibilitychange', handleResume);
     return () => {
       closedByUs = true;
+      window.clearInterval(versionTimer);
       window.removeEventListener('focus', handleResume);
       document.removeEventListener('visibilitychange', handleResume);
       if (reconnectTimer) window.clearTimeout(reconnectTimer);
@@ -1056,6 +1181,14 @@ export const App: React.FC = () => {
             <span>{Math.round(activeBanner.percent)}% · {activeBanner.mode.toUpperCase()}</span>
             <span>{formatSpeed(activeBanner.speedBps)}</span>
           </div>
+        </div>
+      )}
+
+      {/* Subtle top glass pill notification for zero-reload live updates */}
+      {updateNotice && (
+        <div className="update-pill" role="status" aria-live="polite">
+          <span className="update-pill-dot" />
+          Updated to latest version
         </div>
       )}
 

@@ -60,6 +60,7 @@ function sanitizeProfile(profile = {}) {
 }
 
 export function startServer(options = {}) {
+  const APP_VERSION = Date.now().toString();
   const preferredPort = Number(options.port || process.env.PORT || 3000);
   const host = options.host || '0.0.0.0';
   const distDir = options.distDir || path.resolve(__dirname, '../dist');
@@ -113,26 +114,75 @@ export function startServer(options = {}) {
     res.status(200).json({ status: 'ok', uptime: process.uptime() });
   });
 
+  app.get('/version', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.json({ version: APP_VERSION });
+  });
+
   app.get('/api/health', (req, res) => {
     res.json({ ok: true, uptime: process.uptime(), peers: peers.size });
   });
 
-  // Static files (dist takes priority, fallback to public)
+  // Explicit image/png routes for social link previews & PWA icons
+  const servePng = (filename) => (req, res, next) => {
+    const distFile = path.join(distDir, filename);
+    const pubFile = path.join(publicDir, filename);
+    const target = fs.existsSync(distFile) ? distFile : fs.existsSync(pubFile) ? pubFile : null;
+    if (!target) return next();
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.sendFile(target);
+  };
+  app.get('/og-image.png', servePng('og-image.png'));
+  app.get('/icon-512.png', servePng('icon-512.png'));
+
+  const sendIndexHtml = (req, res) => {
+    const indexPath = path.join(distDir, 'index.html');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+    if (!fs.existsSync(indexPath)) {
+      return res.status(200).send('NexaDrop server is running. Run "npm run build" to serve the web UI.');
+    }
+    const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+    const hostHeader = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+    let html = fs.readFileSync(indexPath, 'utf8');
+    if (hostHeader) {
+      const ogUrl = `${rawProto}://${hostHeader}/og-image.png`;
+      html = html.replace(/content="\.?\/og-image\.png"/g, `content="${ogUrl}"`);
+    }
+    res.type('html').send(html);
+  };
+
+  app.get('/', sendIndexHtml);
+  app.get('/index.html', sendIndexHtml);
+
+  // Static files (dist takes priority, fallback to public) with no-store on HTML, CSS, JS
+  const staticOpts = {
+    index: false,
+    setHeaders: (res, filePath) => {
+      if (/\.(html|css|js|mjs)$/i.test(filePath)) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+      } else if (/\.png$/i.test(filePath)) {
+        res.setHeader('Content-Type', 'image/png');
+      }
+    }
+  };
   if (fs.existsSync(distDir)) {
-    app.use(express.static(distDir));
+    app.use(express.static(distDir, staticOpts));
   }
   if (fs.existsSync(publicDir)) {
-    app.use(express.static(publicDir));
+    app.use(express.static(publicDir, staticOpts));
   }
 
   // SPA fallback
   app.use((req, res, next) => {
-    if (req.path.startsWith('/api') || req.path.startsWith('/ws')) return next();
-    const indexPath = path.join(distDir, 'index.html');
-    if (fs.existsSync(indexPath)) {
-      return res.sendFile(indexPath);
+    if (req.path.startsWith('/api') || req.path.startsWith('/ws') || req.path === '/version' || req.path === '/health') {
+      return next();
     }
-    res.status(200).send('NexaDrop server is running. Run "npm run build" to serve the web UI.');
+    return sendIndexHtml(req, res);
   });
 
   const server = http.createServer(app);
@@ -186,6 +236,9 @@ export function startServer(options = {}) {
     ws.on('pong', () => {
       ws.isAlive = true;
     });
+
+    // Send server APP_VERSION on every connection / reconnection for zero-reload live updates
+    sendJson(ws, { type: 'welcome', version: APP_VERSION });
 
     ws.on('message', (raw) => {
       let msg;

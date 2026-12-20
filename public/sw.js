@@ -1,18 +1,12 @@
-const CACHE_NAME = 'nexadrop-v1';
-const APP_SHELL = ['./', './index.html', './manifest.json', './icon.svg', './icon-192.png', './icon-512.png'];
+const CACHE_NAME = 'nexadrop-v2';
 
-self.addEventListener('install', (event) => {
-  event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).catch(() => {})
-  );
+self.addEventListener('install', () => {
   self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
-    )
+    caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
   );
   self.clients.claim();
 });
@@ -21,8 +15,29 @@ self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
   if (request.method !== 'GET') return;
-  if (url.pathname.startsWith('/api') || url.pathname.startsWith('/ws')) return;
+  if (
+    url.pathname.startsWith('/api') ||
+    url.pathname.startsWith('/ws') ||
+    url.pathname === '/version' ||
+    url.pathname === '/health'
+  ) {
+    return;
+  }
 
+  const isCodeOrHtml =
+    request.mode === 'navigate' ||
+    /\.(html|css|js|mjs)$/i.test(url.pathname) ||
+    url.pathname === '/';
+
+  if (isCodeOrHtml) {
+    // Strictly Network-First for HTML, CSS, and JS so cached files never block updates
+    event.respondWith(
+      fetch(request, { cache: 'no-store' }).catch(() => caches.match(request))
+    );
+    return;
+  }
+
+  // Network-First for static assets (icons, manifest, og-image) with cache fallback
   event.respondWith(
     fetch(request)
       .then((response) => {
@@ -32,7 +47,7 @@ self.addEventListener('fetch', (event) => {
         }
         return response;
       })
-      .catch(() => caches.match(request).then((cached) => cached || caches.match('./index.html')))
+      .catch(() => caches.match(request))
   );
 });
 
