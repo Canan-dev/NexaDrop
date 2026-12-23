@@ -243,7 +243,27 @@ export function startServer(options = {}) {
     // Send server APP_VERSION on every connection / reconnection for zero-reload live updates
     sendJson(ws, { type: 'welcome', version: APP_VERSION });
 
-    ws.on('message', (raw) => {
+    ws.on('message', (raw, isBinary) => {
+      // Fast-path: raw binary WebSocket relay frames ([1B idLen][offerId][raw file bytes])
+      if (isBinary) {
+        if (!currentPeerId) return;
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+        if (buf.length < 2) return;
+        const idLen = buf[0];
+        if (idLen === 0 || buf.length < 1 + idLen) return;
+        const offerId = buf.subarray(1, 1 + idLen).toString('utf8');
+        const offer = activeOffers.get(offerId);
+        if (!offer) return;
+        const targetId = offer.senderId === currentPeerId ? offer.receiverId : offer.senderId;
+        const target = peers.get(targetId);
+        if (target && target.ws && target.ws.readyState === WebSocket.OPEN) {
+          try {
+            target.ws.send(buf, { binary: true });
+          } catch {}
+        }
+        return;
+      }
+
       let msg;
       try {
         msg = JSON.parse(raw.toString('utf8'));
@@ -425,6 +445,7 @@ export function startServer(options = {}) {
               fromId: currentPeerId,
               percent: Number(msg.percent) || 0,
               speedBps: Number(msg.speedBps) || 0,
+              etaSeconds: typeof msg.etaSeconds === 'number' ? msg.etaSeconds : null,
               transferredBytes: Number(msg.transferredBytes) || 0,
               totalBytes: Number(msg.totalBytes) || 0,
               currentFile: String(msg.currentFile || '')

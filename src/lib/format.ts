@@ -16,6 +16,19 @@ export function formatSpeed(bps: number): string {
   return `${Math.max(1, Math.round(kbps))} KB/s`;
 }
 
+export function formatEta(seconds?: number | null): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return 'Calculating…';
+  if (seconds < 1) return 'Almost done';
+  const totalSec = Math.ceil(seconds);
+  if (totalSec < 60) return `${totalSec}s left`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  if (mins < 60) return secs > 0 ? `${mins}m ${secs}s left` : `${mins}m left`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}h ${remMins}m left` : `${hours}h left`;
+}
+
 export function getInitials(name: string): string {
   const parts = (name || 'ND').trim().split(/\s+/);
   if (parts.length >= 2) {

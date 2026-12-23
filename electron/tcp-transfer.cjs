@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const DEFAULT_TCP_PORT = 55443;
-const HIGH_WATER_MARK = 1024 * 1024; // 1 MB streaming buffer for fast disk-to-disk throughput
+const HIGH_WATER_MARK = 4 * 1024 * 1024; // 4 MB streaming buffer for fast disk-to-disk throughput
 
 function sanitizeFileName(name) {
   const base = path.basename(String(name || 'file')).replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').trim();
@@ -171,6 +171,13 @@ class TcpTransferEngine {
       const elapsedSec = Math.max(0.05, (now - startedAt) / 1000);
       const speedBps = totalBytesReceived / elapsedSec;
       const percent = offerTotalBytes > 0 ? Math.min(100, (totalBytesReceived / offerTotalBytes) * 100) : 100;
+      const remainingBytes = Math.max(0, offerTotalBytes - totalBytesReceived);
+      const etaSeconds =
+        offerTotalBytes > 0 && speedBps > 0 && remainingBytes > 0
+          ? remainingBytes / speedBps
+          : remainingBytes === 0 && offerTotalBytes > 0
+          ? 0
+          : null;
       this.onEvent('tcp:progress', {
         offerId: currentOfferId,
         direction: 'receive',
@@ -178,6 +185,7 @@ class TcpTransferEngine {
         totalBytes: offerTotalBytes,
         percent,
         speedBps,
+        etaSeconds,
         currentFile
       });
     };
@@ -361,6 +369,13 @@ class TcpTransferEngine {
         const elapsedSec = Math.max(0.05, (now - startedAt) / 1000);
         const speedBps = transferredBytes / elapsedSec;
         const percent = totalSize > 0 ? Math.min(100, (transferredBytes / totalSize) * 100) : 100;
+        const remainingBytes = Math.max(0, totalSize - transferredBytes);
+        const etaSeconds =
+          totalSize > 0 && speedBps > 0 && remainingBytes > 0
+            ? remainingBytes / speedBps
+            : remainingBytes === 0 && totalSize > 0
+            ? 0
+            : null;
         this.onEvent('tcp:progress', {
           offerId,
           direction: 'send',
@@ -368,6 +383,7 @@ class TcpTransferEngine {
           totalBytes: totalSize,
           percent,
           speedBps,
+          etaSeconds,
           currentFile
         });
       };

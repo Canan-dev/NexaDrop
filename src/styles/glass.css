@@ -1228,33 +1228,55 @@ button,
   to { opacity: 1; transform: translate(-50%, 0) scale(1); }
 }
 
-/* Active Transfer Floating Pill */
+/* Active Transfer Progress Card — docked neatly above self profile pill so it NEVER overlaps */
 .transfer-banner {
-  position: fixed;
-  bottom: 20px;
-  right: 20px;
-  z-index: 60;
-  width: 300px;
-  padding: 14px 16px;
+  position: relative;
+  z-index: 20;
+  width: min(380px, calc(100vw - 32px));
+  max-width: 100%;
+  padding: 13px 16px;
   border-radius: 20px;
   display: flex;
   flex-direction: column;
   gap: 8px;
+  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(20px) saturate(180%);
+  animation: modalSpringIn 0.28s var(--spring);
 }
 
 .transfer-bar-track {
   width: 100%;
-  height: 6px;
+  height: 7px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.14);
   overflow: hidden;
 }
 
 .transfer-bar-fill {
+  position: relative;
   height: 100%;
   border-radius: 999px;
   background: linear-gradient(90deg, #0a84ff, #5e5ce6, #30d158);
   transition: width 0.14s linear;
+  overflow: hidden;
+}
+
+.transfer-bar-fill::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.35) 50%,
+    transparent 100%
+  );
+  animation: barShimmer 1.3s ease-in-out infinite;
+}
+
+@keyframes barShimmer {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
 }
 
 /* Subtle top glass pill notification for zero-reload live updates */
@@ -1374,9 +1396,7 @@ button,
     gap: 20px 18px;
   }
   .transfer-banner {
-    left: 14px;
-    right: 14px;
-    width: auto;
-    bottom: 14px;
+    width: min(360px, calc(100vw - 24px));
+    padding: 12px 14px;
   }
 }

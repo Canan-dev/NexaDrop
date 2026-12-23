@@ -55,11 +55,12 @@ export interface PeerTransferState {
   status: PeerTransferStatus;
   percent: number;
   speedBps: number;
+  etaSeconds?: number | null;
   transferredBytes: number;
   totalBytes: number;
   currentFile?: string;
   message?: string;
-  mode?: 'tcp' | 'webrtc';
+  mode?: 'tcp' | 'webrtc' | 'relay';
   savedFiles?: { name: string; path?: string; size: number }[];
 }
 

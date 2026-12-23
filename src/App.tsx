@@ -27,7 +27,7 @@ import {
   saveProfileSyncToLocalStorage,
   saveSettings
 } from './lib/storage';
-import { formatBytes, formatSpeed, generateThumbnailFromFile, playChime } from './lib/format';
+import { formatBytes, formatEta, formatSpeed, generateThumbnailFromFile, playChime } from './lib/format';
 import { recompressDataUrlToJpeg } from './lib/image';
 import { WebRtcTransferManager } from './lib/webrtc';
 import { Avatar } from './components/Avatar';
@@ -59,6 +59,7 @@ try {
     initialProfile = loadProfileSyncFromLocalStorage();
     const isElectronBoot = Boolean(window.nexaElectron?.isElectron);
     bootstrapWs = new WebSocket(getWsUrl());
+    bootstrapWs.binaryType = 'arraybuffer';
     bootstrapWs.onopen = () => {
       const savedProfile = loadProfileSyncFromLocalStorage();
       const safePhoto =
@@ -136,8 +137,11 @@ export const App: React.FC = () => {
     direction: 'send' | 'receive';
     percent: number;
     speedBps: number;
+    etaSeconds: number | null;
+    transferredBytes: number;
+    totalBytes: number;
     currentFile: string;
-    mode: 'tcp' | 'webrtc';
+    mode: 'tcp' | 'webrtc' | 'relay';
     peerId: string;
   } | null>(null);
 
@@ -317,19 +321,22 @@ export const App: React.FC = () => {
   if (!webrtcRef.current) {
     webrtcRef.current = new WebRtcTransferManager({
       sendSignal: sendWs,
+      getWs: () => wsRef.current,
       onProgress: (p) => {
         const mapping = offerToPeerRef.current.get(p.offerId);
         const peerId = mapping?.peerId;
         if (peerId) {
+          const txMode = p.mode === 'relay' ? 'relay' : 'webrtc';
           updatePeerTransfer(peerId, {
             offerId: p.offerId,
             status: p.direction === 'send' ? 'sending' : 'receiving',
             percent: p.percent,
             speedBps: p.speedBps,
+            etaSeconds: p.etaSeconds,
             transferredBytes: p.transferredBytes,
             totalBytes: p.totalBytes,
             currentFile: p.currentFile,
-            mode: 'webrtc'
+            mode: txMode
           });
           const peerName = peersRef.current.find((x) => x.id === peerId)?.name || 'Peer';
           setActiveBanner({
@@ -338,8 +345,11 @@ export const App: React.FC = () => {
             direction: p.direction,
             percent: p.percent,
             speedBps: p.speedBps,
+            etaSeconds: p.etaSeconds,
+            transferredBytes: p.transferredBytes,
+            totalBytes: p.totalBytes,
             currentFile: p.currentFile,
-            mode: 'webrtc',
+            mode: txMode,
             peerId
           });
         }
@@ -363,11 +373,20 @@ export const App: React.FC = () => {
       const mapping = offerToPeerRef.current.get(p.offerId);
       const peerId = mapping?.peerId;
       if (peerId) {
+        const etaSeconds =
+          typeof p.etaSeconds === 'number'
+            ? p.etaSeconds
+            : p.speedBps > 0 && p.totalBytes > p.transferredBytes
+            ? (p.totalBytes - p.transferredBytes) / p.speedBps
+            : p.totalBytes > 0 && p.transferredBytes >= p.totalBytes
+            ? 0
+            : null;
         updatePeerTransfer(peerId, {
           offerId: p.offerId,
           status: p.direction === 'send' ? 'sending' : 'receiving',
           percent: p.percent,
           speedBps: p.speedBps,
+          etaSeconds,
           transferredBytes: p.transferredBytes,
           totalBytes: p.totalBytes,
           currentFile: p.currentFile,
@@ -380,6 +399,9 @@ export const App: React.FC = () => {
           direction: p.direction,
           percent: p.percent,
           speedBps: p.speedBps,
+          etaSeconds,
+          transferredBytes: p.transferredBytes,
+          totalBytes: p.totalBytes,
           currentFile: p.currentFile,
           mode: 'tcp',
           peerId
@@ -435,7 +457,26 @@ export const App: React.FC = () => {
         offerId: offer.offerId,
         status: 'receiving',
         percent: 0,
+        speedBps: 0,
+        etaSeconds: null,
+        transferredBytes: 0,
+        totalBytes: offer.totalSize,
+        currentFile: offer.files[0]?.name || '',
         mode
+      });
+
+      setActiveBanner({
+        offerId: offer.offerId,
+        peerName: offer.senderName,
+        direction: 'receive',
+        percent: 0,
+        speedBps: 0,
+        etaSeconds: null,
+        transferredBytes: 0,
+        totalBytes: offer.totalSize,
+        currentFile: offer.files[0]?.name || 'Connecting…',
+        mode,
+        peerId: offer.senderId
       });
 
       sendWs({
@@ -596,6 +637,7 @@ export const App: React.FC = () => {
     };
 
     const bindSocket = (ws: WebSocket) => {
+      ws.binaryType = 'arraybuffer';
       wsRef.current = ws;
 
       if (ws.readyState === WebSocket.OPEN) {
@@ -613,6 +655,17 @@ export const App: React.FC = () => {
       };
 
       ws.onmessage = async (event) => {
+        // Fast-path: raw binary WebSocket relay chunks
+        if (event.data instanceof ArrayBuffer) {
+          webrtcRef.current?.handleRelayBinary(event.data);
+          return;
+        }
+        if (typeof Blob !== 'undefined' && event.data instanceof Blob) {
+          const buf = await event.data.arrayBuffer();
+          webrtcRef.current?.handleRelayBinary(buf);
+          return;
+        }
+
         let msg: any;
         try {
           msg = JSON.parse(event.data);
@@ -770,6 +823,10 @@ export const App: React.FC = () => {
             await webrtcRef.current?.handleIce(msg.offerId, msg.candidate);
             break;
           }
+          case 'transfer:progress': {
+            webrtcRef.current?.handleRemoteProgress(msg);
+            break;
+          }
           case 'relay:start': {
             webrtcRef.current?.handleRelayStart(msg);
             break;
@@ -798,6 +855,7 @@ export const App: React.FC = () => {
 
     const connect = () => {
       const ws = new WebSocket(getWsUrl());
+      ws.binaryType = 'arraybuffer';
       bindSocket(ws);
     };
 
@@ -1140,7 +1198,10 @@ export const App: React.FC = () => {
                 let pillLabel = '';
                 if (tx?.status === 'waiting') pillLabel = 'Waiting...';
                 else if (tx?.status === 'sending' || tx?.status === 'receiving') {
-                  pillLabel = `${Math.round(pct)}% · ${formatSpeed(tx.speedBps)}`;
+                  pillLabel =
+                    tx.etaSeconds != null && tx.etaSeconds > 0
+                      ? `${Math.round(pct)}% · ${formatEta(tx.etaSeconds)}`
+                      : `${Math.round(pct)}% · ${formatSpeed(tx.speedBps)}`;
                 } else if (tx?.status === 'sent') pillLabel = 'Sent ✓';
                 else if (tx?.status === 'received') pillLabel = 'Received ✓';
                 else if (tx?.status === 'declined') pillLabel = 'Declined';
@@ -1222,8 +1283,45 @@ export const App: React.FC = () => {
           )}
         </section>
 
-        {/* Bottom Center "My Device" Profile Pill */}
+        {/* Bottom Center "My Device" Profile Pill + Docked Progress Card above it (never overlaps!) */}
         <footer className="self-badge-dock">
+          {activeBanner && (
+            <div className="glass-panel transfer-banner" role="status" aria-live="polite">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {activeBanner.direction === 'send' ? 'Sending to' : 'Receiving from'} {activeBanner.peerName}
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {activeBanner.currentFile || 'Streaming…'}
+                  </div>
+                </div>
+                <button className="close-circle" style={{ width: 26, height: 26, flexShrink: 0 }} onClick={handleCancelActive} title="Cancel transfer" aria-label="Cancel transfer">
+                  <X size={13} />
+                </button>
+              </div>
+              <div className="transfer-bar-track">
+                <div
+                  className="transfer-bar-fill"
+                  style={{ width: `${Math.max(2, Math.min(100, activeBanner.percent))}%` }}
+                />
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 11.5, color: 'var(--text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+                <span style={{ whiteSpace: 'nowrap' }}>
+                  <strong style={{ color: 'var(--text-primary)' }}>{Math.round(activeBanner.percent)}%</strong>
+                  {activeBanner.totalBytes > 0
+                    ? ` · ${formatBytes(activeBanner.transferredBytes)} / ${formatBytes(activeBanner.totalBytes)}`
+                    : ''}
+                  {` · ${activeBanner.mode === 'webrtc' ? 'P2P' : activeBanner.mode.toUpperCase()}`}
+                </span>
+                <span style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
+                  {activeBanner.speedBps > 0 ? `${formatSpeed(activeBanner.speedBps)} · ` : ''}
+                  {formatEta(activeBanner.etaSeconds)}
+                </span>
+              </div>
+            </div>
+          )}
+
           <button
             className="glass-panel self-badge"
             onClick={() => setShowProfileEditor(true)}
@@ -1275,32 +1373,6 @@ export const App: React.FC = () => {
           }
         }}
       />
-
-      {/* Active Transfer Floating Progress Card */}
-      {activeBanner && (
-        <div className="glass-panel transfer-banner">
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 12.5, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {activeBanner.direction === 'send' ? 'Sending to' : 'Receiving from'} {activeBanner.peerName}
-              </div>
-              <div style={{ fontSize: 11, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {activeBanner.currentFile || 'Streaming…'}
-              </div>
-            </div>
-            <button className="close-circle" style={{ width: 26, height: 26 }} onClick={handleCancelActive} title="Cancel transfer">
-              <X size={13} />
-            </button>
-          </div>
-          <div className="transfer-bar-track">
-            <div className="transfer-bar-fill" style={{ width: `${activeBanner.percent}%` }} />
-          </div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, color: 'var(--text-secondary)' }}>
-            <span>{Math.round(activeBanner.percent)}% · {activeBanner.mode.toUpperCase()}</span>
-            <span>{formatSpeed(activeBanner.speedBps)}</span>
-          </div>
-        </div>
-      )}
 
       {/* Non-intrusive update pill shown only on WebSocket welcome version mismatch when idle */}
       {updateNotice && (
