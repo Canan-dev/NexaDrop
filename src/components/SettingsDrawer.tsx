@@ -4,7 +4,8 @@ import {
   Shield,
   Volume2,
   Bluetooth,
-  Flame
+  Flame,
+  Zap
 } from 'lucide-react';
 import type { AppSettings } from '../types';
 
@@ -132,6 +133,28 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
               aria-checked={settings.soundEnabled}
               aria-label="Sound Effects"
               onClick={() => onChangeSettings({ ...settings, soundEnabled: !settings.soundEnabled })}
+            />
+          </div>
+
+          <div className="ios-settings-divider" />
+
+          <div className="ios-settings-row">
+            <div className="ios-settings-row-left">
+              <div className="ios-row-icon blue">
+                <Zap size={17} />
+              </div>
+              <div className="ios-row-copy">
+                <h4>Fast Video Compression</h4>
+                <p>Shrink large videos while keeping HD quality</p>
+              </div>
+            </div>
+            <button
+              type="button"
+              className={`ios-switch ${settings.compressVideos ? 'on' : ''}`}
+              role="switch"
+              aria-checked={settings.compressVideos}
+              aria-label="Fast Video Compression"
+              onClick={() => onChangeSettings({ ...settings, compressVideos: !settings.compressVideos })}
             />
           </div>
         </div>

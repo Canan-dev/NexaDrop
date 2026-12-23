@@ -12,7 +12,8 @@ const LS_HISTORY_KEY = 'nexadrop_history_v1';
 export const DEFAULT_SETTINGS: AppSettings = {
   alwaysAsk: true, // Strictly ON by default!
   soundEnabled: true,
-  notificationsEnabled: true
+  notificationsEnabled: true,
+  compressVideos: true // Smart HD video compression ON by default!
 };
 
 function openDb(): Promise<IDBDatabase | null> {
@@ -225,7 +226,8 @@ export function loadSettings(): AppSettings {
       return {
         alwaysAsk: typeof parsed.alwaysAsk === 'boolean' ? parsed.alwaysAsk : true,
         soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
-        notificationsEnabled: typeof parsed.notificationsEnabled === 'boolean' ? parsed.notificationsEnabled : true
+        notificationsEnabled: typeof parsed.notificationsEnabled === 'boolean' ? parsed.notificationsEnabled : true,
+        compressVideos: typeof parsed.compressVideos === 'boolean' ? parsed.compressVideos : true
       };
     }
   } catch {}

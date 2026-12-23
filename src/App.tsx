@@ -29,6 +29,7 @@ import {
 } from './lib/storage';
 import { formatBytes, formatEta, formatSpeed, generateThumbnailFromFile, playChime } from './lib/format';
 import { recompressDataUrlToJpeg } from './lib/image';
+import { compressVideoSmart, isVideoFile } from './lib/videoCompress';
 import { WebRtcTransferManager } from './lib/webrtc';
 import { Avatar } from './components/Avatar';
 import { ProfileEditorModal } from './components/ProfileEditorModal';
@@ -144,6 +145,13 @@ export const App: React.FC = () => {
     mode: 'tcp' | 'webrtc' | 'relay';
     peerId: string;
   } | null>(null);
+  const [compressionBanner, setCompressionBanner] = useState<{
+    fileName: string;
+    percent: number;
+    originalSize: number;
+    fileIndex: number;
+    totalFiles: number;
+  } | null>(null);
 
   // PWA install prompt & smart detection
   const [deferredInstallPrompt, setDeferredInstallPrompt] = useState<any>(null);
@@ -167,6 +175,7 @@ export const App: React.FC = () => {
   const toastTimerRef = useRef<number | null>(null);
   const currentVersionRef = useRef<string | null>(bootstrapVersion);
   const activeBannerRef = useRef<typeof activeBanner>(activeBanner);
+  const compressionAbortRef = useRef<AbortController | null>(null);
   const lastPongRef = useRef<number>(Date.now());
   const pongTimeoutRef = useRef<number | null>(null);
 
@@ -843,6 +852,14 @@ export const App: React.FC = () => {
             webrtcRef.current?.handleRelayDone(msg);
             break;
           }
+          case 'relay:http-ready': {
+            webrtcRef.current?.handleRelayHttpReady(msg);
+            break;
+          }
+          case 'relay:http-done': {
+            webrtcRef.current?.handleRelayHttpDone(msg);
+            break;
+          }
         }
       };
 
@@ -974,6 +991,7 @@ export const App: React.FC = () => {
 
     let filesMeta: FileMeta[] = [];
     let thumbnail = '';
+    let finalWebFiles = opts.webFiles;
 
     if (opts.electronFiles && opts.electronFiles.length > 0) {
       filesMeta = opts.electronFiles.map(({ id, name, size, type, relativePath }) => ({
@@ -983,15 +1001,60 @@ export const App: React.FC = () => {
         type,
         relativePath
       }));
-    } else if (opts.webFiles && opts.webFiles.length > 0) {
-      filesMeta = opts.webFiles.map((f, idx) => ({
+    } else if (finalWebFiles && finalWebFiles.length > 0) {
+      // Smart HD video compression (when enabled in Settings) so videos send super fast while keeping crisp quality
+      const hasCandidateVideo =
+        settingsRef.current.compressVideos &&
+        finalWebFiles.some((f) => isVideoFile(f) && f.size >= 4 * 1024 * 1024);
+
+      if (hasCandidateVideo) {
+        const abortCtrl = new AbortController();
+        compressionAbortRef.current = abortCtrl;
+        const optimizedFiles: File[] = [];
+        let compressedCount = 0;
+        let savedBytesTotal = 0;
+        let origBytesTotal = 0;
+
+        for (let i = 0; i < finalWebFiles.length; i++) {
+          const f = finalWebFiles[i];
+          if (!abortCtrl.signal.aborted && isVideoFile(f) && f.size >= 4 * 1024 * 1024) {
+            const res = await compressVideoSmart(f, {
+              fileIndex: i,
+              totalFiles: finalWebFiles.length,
+              signal: abortCtrl.signal,
+              onProgress: (p) => setCompressionBanner(p)
+            });
+            optimizedFiles.push(res.file);
+            if (res.compressed) {
+              compressedCount++;
+              savedBytesTotal += res.originalSize - res.finalSize;
+              origBytesTotal += res.originalSize;
+            }
+          } else {
+            optimizedFiles.push(f);
+          }
+        }
+
+        compressionAbortRef.current = null;
+        setCompressionBanner(null);
+        finalWebFiles = optimizedFiles;
+
+        if (compressedCount > 0 && origBytesTotal > 0) {
+          const pctSaved = Math.round((savedBytesTotal / origBytesTotal) * 100);
+          showToast(
+            `Video optimized: ${formatBytes(origBytesTotal)} → ${formatBytes(origBytesTotal - savedBytesTotal)} (${pctSaved}% smaller)`
+          );
+        }
+      }
+
+      filesMeta = finalWebFiles.map((f, idx) => ({
         id: `${idx}-${f.name}-${f.size}`,
         name: f.name,
         size: f.size,
         type: f.type || 'application/octet-stream',
         relativePath: (f as any).webkitRelativePath || ''
       }));
-      const firstImage = opts.webFiles.find((f) => f.type.startsWith('image/'));
+      const firstImage = finalWebFiles.find((f) => f.type.startsWith('image/'));
       if (firstImage) {
         thumbnail = await generateThumbnailFromFile(firstImage);
       }
@@ -1001,7 +1064,7 @@ export const App: React.FC = () => {
 
     pendingOutgoingFilesRef.current.set(offerId, {
       targetId: targetPeerId,
-      webFiles: opts.webFiles,
+      webFiles: finalWebFiles,
       electronFiles: opts.electronFiles
     });
     offerToPeerRef.current.set(offerId, { peerId: targetPeerId, direction: 'send' });
@@ -1285,6 +1348,42 @@ export const App: React.FC = () => {
 
         {/* Bottom Center "My Device" Profile Pill + Docked Progress Card above it (never overlaps!) */}
         <footer className="self-badge-dock">
+          {compressionBanner && !activeBanner && (
+            <div className="glass-panel transfer-banner" role="status" aria-live="polite">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    Optimizing video for fast send…
+                  </div>
+                  <div style={{ fontSize: 11, color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {compressionBanner.fileName} · Keeping HD quality
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="glass-pill"
+                  style={{ padding: '4px 10px', fontSize: 11.5, fontWeight: 600, flexShrink: 0 }}
+                  onClick={() => compressionAbortRef.current?.abort()}
+                >
+                  Skip
+                </button>
+              </div>
+              <div className="transfer-bar-track">
+                <div
+                  className="transfer-bar-fill"
+                  style={{ width: `${Math.max(4, Math.min(100, compressionBanner.percent))}%` }}
+                />
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 11.5, color: 'var(--text-secondary)', fontVariantNumeric: 'tabular-nums' }}>
+                <span>
+                  <strong style={{ color: 'var(--text-primary)' }}>{Math.round(compressionBanner.percent)}%</strong>
+                  {` · ${formatBytes(compressionBanner.originalSize)}`}
+                </span>
+                <span>Tap Skip to send original</span>
+              </div>
+            </div>
+          )}
+
           {activeBanner && (
             <div className="glass-panel transfer-banner" role="status" aria-live="polite">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>

@@ -76,8 +76,8 @@ export function startServer(options = {}) {
   // Basic CORS for local dev and cross-origin LAN sync
   app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-File-Name,X-File-Size,X-File-Mime');
     if (req.method === 'OPTIONS') return res.sendStatus(204);
     next();
   });
@@ -85,6 +85,14 @@ export function startServer(options = {}) {
   // In-memory state
   const peers = new Map(); // peerId -> { ws, profile, remoteIp, connectedAt }
   const activeOffers = new Map(); // offerId -> { senderId, receiverId, status, createdAt }
+  const httpRelayStreams = new Map(); // `${offerId}:${fileIndex}` -> { uploadReq, uploadRes, downloadRes, timer, meta, done }
+
+  const cleanupRelayKey = (key) => {
+    const entry = httpRelayStreams.get(key);
+    if (!entry) return;
+    if (entry.timer) clearTimeout(entry.timer);
+    httpRelayStreams.delete(key);
+  };
 
   // Prune stale offers every 30s
   const cleanupTimer = setInterval(() => {
@@ -123,6 +131,120 @@ export function startServer(options = {}) {
 
   app.get('/api/health', (req, res) => {
     res.json({ ok: true, uptime: process.uptime(), peers: peers.size });
+  });
+
+  // Zero-RAM HTTP streaming pipe for large videos & files (consent-gated via activeOffers)
+  const startPipeIfReady = (key) => {
+    const entry = httpRelayStreams.get(key);
+    if (!entry || entry.piping || !entry.uploadReq || !entry.downloadRes) return;
+    entry.piping = true;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+
+    const { uploadReq, uploadRes, downloadRes, meta } = entry;
+    const safeName = path.basename(String(meta.name || 'nexadrop-file')).replace(/[\r\n"]/g, '_');
+    const encodedName = encodeURIComponent(safeName);
+
+    downloadRes.status(200);
+    downloadRes.setHeader('Content-Type', meta.mime || 'application/octet-stream');
+    downloadRes.setHeader('Content-Disposition', `attachment; filename="${safeName}"; filename*=UTF-8''${encodedName}`);
+    downloadRes.setHeader('Cache-Control', 'no-store');
+    downloadRes.setHeader('X-Accel-Buffering', 'no');
+    if (meta.size > 0) {
+      downloadRes.setHeader('Content-Length', String(meta.size));
+    }
+
+    let settled = false;
+    const finish = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupRelayKey(key);
+      if (err) {
+        if (!uploadRes.headersSent) uploadRes.status(502).json({ ok: false, error: err.message });
+        else try { uploadRes.end(); } catch {}
+        if (!downloadRes.writableEnded) try { downloadRes.destroy(err); } catch {}
+        return;
+      }
+      if (!uploadRes.headersSent) uploadRes.json({ ok: true });
+    };
+
+    uploadReq.on('error', finish);
+    uploadReq.on('aborted', () => finish(new Error('Sender cancelled upload')));
+    downloadRes.on('error', finish);
+    downloadRes.on('close', () => {
+      if (!downloadRes.writableEnded) finish(new Error('Receiver closed download'));
+    });
+    downloadRes.on('finish', () => finish(null));
+
+    uploadReq.pipe(downloadRes);
+  };
+
+  app.put('/api/relay/:offerId/:fileIndex', (req, res) => {
+    const { offerId, fileIndex } = req.params;
+    const offer = activeOffers.get(offerId);
+    if (!offer || offer.status !== 'accepted') {
+      req.resume();
+      return res.status(403).json({ ok: false, error: 'Offer not accepted' });
+    }
+
+    const key = `${offerId}:${fileIndex}`;
+    const name = String(req.query.name || req.headers['x-file-name'] || 'nexadrop-file');
+    const size = Math.max(0, Number(req.query.size || req.headers['x-file-size'] || 0));
+    const mime = String(req.query.mime || req.headers['x-file-mime'] || 'application/octet-stream');
+
+    let entry = httpRelayStreams.get(key);
+    if (!entry) {
+      entry = { uploadReq: null, uploadRes: null, downloadRes: null, timer: null, meta: { name, size, mime }, piping: false };
+      httpRelayStreams.set(key, entry);
+      entry.timer = setTimeout(() => {
+        if (!entry.piping) {
+          cleanupRelayKey(key);
+          if (!res.headersSent) res.status(504).json({ ok: false, error: 'Receiver timed out' });
+        }
+      }, 30000);
+    } else {
+      entry.meta = { name, size, mime };
+    }
+
+    entry.uploadReq = req;
+    entry.uploadRes = res;
+    req.setTimeout(0);
+    res.setTimeout(0);
+    startPipeIfReady(key);
+  });
+
+  app.get('/api/relay/:offerId/:fileIndex', (req, res) => {
+    const { offerId, fileIndex } = req.params;
+    const offer = activeOffers.get(offerId);
+    if (!offer || offer.status !== 'accepted') {
+      return res.status(403).send('Offer not accepted');
+    }
+
+    const key = `${offerId}:${fileIndex}`;
+    const name = String(req.query.name || 'nexadrop-file');
+    const size = Math.max(0, Number(req.query.size || 0));
+    const mime = String(req.query.mime || 'application/octet-stream');
+
+    let entry = httpRelayStreams.get(key);
+    if (!entry) {
+      entry = { uploadReq: null, uploadRes: null, downloadRes: null, timer: null, meta: { name, size, mime }, piping: false };
+      httpRelayStreams.set(key, entry);
+      entry.timer = setTimeout(() => {
+        if (!entry.piping) {
+          cleanupRelayKey(key);
+          if (!res.headersSent) res.status(504).send('Sender timed out');
+        }
+      }, 30000);
+    } else if (!entry.meta.name && name) {
+      entry.meta = { name, size, mime };
+    }
+
+    entry.downloadRes = res;
+    req.setTimeout(0);
+    res.setTimeout(0);
+    startPipeIfReady(key);
   });
 
   // Explicit image/png routes for social link previews & PWA icons
@@ -473,7 +595,9 @@ export function startServer(options = {}) {
         case 'relay:start':
         case 'relay:chunk':
         case 'relay:file-end':
-        case 'relay:done': {
+        case 'relay:done':
+        case 'relay:http-ready':
+        case 'relay:http-done': {
           if (!currentPeerId) return;
           const target = peers.get(msg.targetId);
           if (target) {

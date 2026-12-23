@@ -1,15 +1,16 @@
 import type { FileMeta } from '../types';
 
-const BASE_CHUNK_SIZE = 64 * 1024; // 64 KB safe baseline (iOS Safari / Firefox / Chrome)
-const FAST_CHUNK_SIZE = 128 * 1024; // 128 KB when SCTP maxMessageSize supports >= 256 KB
-const RELAY_CHUNK_SIZE = 256 * 1024; // 256 KB binary WebSocket relay chunks (no base64 overhead!)
-const MAX_DC_BUFFERED_AMOUNT = 8 * 1024 * 1024; // 8 MB high-water mark keeps WebRTC pipe saturated
-const DC_BUFFERED_LOW_THRESHOLD = 4 * 1024 * 1024; // 4 MB refill threshold (no drain stall)
-const MAX_WS_BUFFERED_AMOUNT = 4 * 1024 * 1024; // 4 MB WS send buffer cap
-const WS_BUFFERED_RESUME_AMOUNT = 1.5 * 1024 * 1024; // Resume pushing WS chunks below 1.5 MB
-const WEBRTC_CONNECT_TIMEOUT_MS = 4500; // Allow LAN/Wi-Fi P2P enough time before WS binary relay
-const PROGRESS_INTERVAL_MS = 100;
-const ACK_INTERVAL_MS = 250;
+const SAFE_CHUNK_SIZE = 64 * 1024; // 64 KB safe across Chrome, iOS Safari, Firefox & Edge
+const MIN_CHUNK_SIZE = 16 * 1024; // 16 KB ultra-safe fallback if a browser rejects 64 KB
+const RELAY_CHUNK_SIZE = 128 * 1024; // 128 KB binary WebSocket relay chunks
+const MAX_DC_BUFFERED_AMOUNT = 4 * 1024 * 1024; // 4 MB high-water mark keeps pipe fast without choking Safari
+const DC_BUFFERED_LOW_THRESHOLD = 1 * 1024 * 1024; // 1 MB refill threshold
+const MAX_WS_BUFFERED_AMOUNT = 3 * 1024 * 1024; // 3 MB WS send buffer cap
+const WS_BUFFERED_RESUME_AMOUNT = 1 * 1024 * 1024; // Resume pushing WS chunks below 1 MB
+const WEBRTC_CONNECT_TIMEOUT_MS = 3500; // Fall back quickly to zero-RAM HTTP streaming pipe if P2P doesn't open
+const PROGRESS_INTERVAL_MS = 120;
+const ACK_INTERVAL_MS = 300;
+const BLOB_REVOKE_DELAY_MS = 60_000; // 60s so mobile browsers never abort large video downloads
 
 const RTC_CONFIG: RTCConfiguration = {
   iceCandidatePoolSize: 6,
@@ -66,7 +67,7 @@ function base64ToArrayBuffer(b64: string): ArrayBuffer {
   return bytes.buffer;
 }
 
-/** Smooth speed & ETA tracker using exponential moving average. */
+/** Smooth, honest speed & ETA tracker using exponential moving average. */
 class SpeedTracker {
   private lastSampleAt: number;
   private lastSampleBytes = 0;
@@ -78,29 +79,31 @@ class SpeedTracker {
 
   sample(transferredBytes: number, totalBytes: number, startedAt: number, now = Date.now()) {
     const dt = (now - this.lastSampleAt) / 1000;
-    if (dt >= 0.15) {
-      const db = Math.max(0, transferredBytes - this.lastSampleBytes);
+    if (dt >= 0.2 && transferredBytes > this.lastSampleBytes) {
+      const db = transferredBytes - this.lastSampleBytes;
       const instantBps = db / dt;
-      if (instantBps > 0) {
-        this.smoothedBps = this.smoothedBps === 0 ? instantBps : this.smoothedBps * 0.65 + instantBps * 0.35;
+      if (instantBps > 0 && Number.isFinite(instantBps)) {
+        this.smoothedBps = this.smoothedBps === 0 ? instantBps : this.smoothedBps * 0.6 + instantBps * 0.4;
       }
       this.lastSampleAt = now;
       this.lastSampleBytes = transferredBytes;
     }
 
-    const elapsedSec = Math.max(0.05, (now - startedAt) / 1000);
+    const elapsedSec = Math.max(0.25, (now - startedAt) / 1000);
     const avgBps = transferredBytes / elapsedSec;
     const speedBps = this.smoothedBps > 0 ? this.smoothedBps : avgBps;
 
     const remainingBytes = Math.max(0, totalBytes - transferredBytes);
+    // Wait until at least 0.4s elapsed & 64 KB moved before estimating ETA to prevent wild "100h left" spikes
+    const hasWarmup = elapsedSec >= 0.4 && transferredBytes >= 64 * 1024;
     const etaSeconds =
-      totalBytes > 0 && speedBps > 0 && remainingBytes > 0
-        ? remainingBytes / speedBps
-        : remainingBytes === 0 && totalBytes > 0
+      remainingBytes === 0 && totalBytes > 0
         ? 0
+        : hasWarmup && totalBytes > 0 && speedBps > 1024
+        ? remainingBytes / speedBps
         : null;
 
-    return { speedBps, etaSeconds };
+    return { speedBps: Number.isFinite(speedBps) ? speedBps : 0, etaSeconds };
   }
 }
 
@@ -119,6 +122,7 @@ export interface WebRtcProgress {
 interface ActiveSession {
   pc: RTCPeerConnection | null;
   dc: RTCDataChannel | null;
+  xhr: XMLHttpRequest | null;
   cancelled: boolean;
   usingRelay: boolean;
   fallbackTimer: number | null;
@@ -140,13 +144,15 @@ interface RelayReceiveState {
 }
 
 /**
- * Browser/PWA high-speed P2P transfer engine using WebRTC DataChannels
- * (STUN + TURN + pipelined 64–128 KB chunking + 8 MB buffer saturation) with
- * automatic binary WebSocket relay fallback (256 KB raw binary frames, zero base64).
+ * High-speed hybrid browser transfer engine:
+ * 1. Direct WebRTC DataChannel P2P (STUN + TURN + safe 64 KB pipelined chunking)
+ * 2. Automatic Zero-RAM HTTP Streaming Pipe (/api/relay/:offerId/:index) — handles multi-GB videos!
+ * 3. Secondary Binary WebSocket Relay fallback if HTTP endpoint is unavailable.
  */
 export class WebRtcTransferManager {
   private sessions = new Map<string, ActiveSession>();
   private relayReceivers = new Map<string, RelayReceiveState>();
+  private httpReceivers = new Map<string, { savedFiles: { name: string; size: number }[]; totalBytes: number; startedAt: number }>();
   private sendSignal: (msg: any) => void;
   private getWs: () => WebSocket | null;
   private onProgress: (p: WebRtcProgress) => void;
@@ -190,9 +196,22 @@ export class WebRtcTransferManager {
     document.body.appendChild(a);
     a.click();
     setTimeout(() => {
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-    }, 3000);
+      try { document.body.removeChild(a); } catch {}
+      try { URL.revokeObjectURL(url); } catch {}
+    }, BLOB_REVOKE_DELAY_MS);
+  }
+
+  private triggerUrlDownload(url: string, name: string) {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.rel = 'noopener';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      try { document.body.removeChild(a); } catch {}
+    }, 5000);
   }
 
   cancel(offerId: string) {
@@ -204,15 +223,16 @@ export class WebRtcTransferManager {
         s.remoteDoneResolver();
         s.remoteDoneResolver = null;
       }
-      try {
-        s.dc?.close();
-      } catch {}
-      try {
-        s.pc?.close();
-      } catch {}
+      if (s.xhr) {
+        try { s.xhr.abort(); } catch {}
+        s.xhr = null;
+      }
+      try { s.dc?.close(); } catch {}
+      try { s.pc?.close(); } catch {}
       this.sessions.delete(offerId);
     }
     this.relayReceivers.delete(offerId);
+    this.httpReceivers.delete(offerId);
   }
 
   /** Called on sender when receiver confirms bytes received via WebSocket progress ack. */
@@ -241,7 +261,7 @@ export class WebRtcTransferManager {
     });
   }
 
-  /** Wait until WebSocket send buffer drops below threshold so sender stays responsive and honest. */
+  /** Wait until WebSocket send buffer drops below threshold. */
   private waitForWsBuffer(ws: WebSocket, maxBytes: number, resumeBytes: number): Promise<void> {
     if (ws.readyState !== WebSocket.OPEN || ws.bufferedAmount <= maxBytes) {
       return Promise.resolve();
@@ -251,15 +271,255 @@ export class WebRtcTransferManager {
         if (ws.readyState !== WebSocket.OPEN || ws.bufferedAmount <= resumeBytes) {
           return resolve();
         }
-        window.setTimeout(check, 8);
+        window.setTimeout(check, 10);
       };
-      window.setTimeout(check, 8);
+      window.setTimeout(check, 10);
     });
   }
 
   /**
-   * Automatic binary WebSocket relay fallback if direct WebRTC ICE does not connect within timeout.
-   * Uses 256 KB raw binary frames (zero base64 overhead, zero JSON stringify/parse on server).
+   * Primary high-speed fallback: Zero-RAM HTTP streaming pipe through server/index.js.
+   * Streams directly from sender disk → server pipe → receiver browser download manager.
+   * No ArrayBuffer accumulation, works for multi-GB videos on iPhone/Android!
+   */
+  private async startHttpStreamSend(offerId: string, targetId: string, files: File[], session: ActiveSession) {
+    if (session.cancelled || session.usingRelay) return;
+    session.usingRelay = true;
+    if (session.fallbackTimer) {
+      window.clearTimeout(session.fallbackTimer);
+      session.fallbackTimer = null;
+    }
+    try { session.dc?.close(); } catch {}
+    try { session.pc?.close(); } catch {}
+    session.pc = null;
+    session.dc = null;
+
+    const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+    let completedBytes = 0;
+    const startedAt = Date.now();
+    const tracker = new SpeedTracker(startedAt);
+    let lastReport = 0;
+    let lastAck = 0;
+
+    try {
+      for (let i = 0; i < files.length; i++) {
+        if (session.cancelled) throw new Error('Cancelled');
+        const file = files[i];
+        const mime = file.type || 'application/octet-stream';
+
+        // Tell receiver to open its native download stream right away
+        this.sendSignal({
+          type: 'relay:http-ready',
+          offerId,
+          targetId,
+          index: i,
+          totalFiles: files.length,
+          name: file.name,
+          size: file.size,
+          mime,
+          totalBytes
+        });
+
+        const params = new URLSearchParams({
+          name: file.name,
+          size: String(file.size),
+          mime
+        });
+        const uploadUrl = `/api/relay/${encodeURIComponent(offerId)}/${i}?${params.toString()}`;
+
+        await new Promise<void>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          session.xhr = xhr;
+          xhr.open('PUT', uploadUrl, true);
+          xhr.setRequestHeader('Content-Type', mime);
+          xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+          xhr.setRequestHeader('X-File-Size', String(file.size));
+          xhr.setRequestHeader('X-File-Mime', mime);
+
+          xhr.upload.onprogress = (ev) => {
+            if (session.cancelled) return;
+            const now = Date.now();
+            const currentTotal = completedBytes + (ev.loaded || 0);
+            if (now - lastReport >= PROGRESS_INTERVAL_MS || currentTotal >= totalBytes) {
+              lastReport = now;
+              const { speedBps, etaSeconds } = tracker.sample(currentTotal, totalBytes, startedAt, now);
+              const percent = totalBytes > 0 ? Math.min(99.9, (currentTotal / totalBytes) * 100) : 100;
+              this.onProgress({
+                offerId,
+                direction: 'send',
+                percent,
+                speedBps,
+                etaSeconds,
+                transferredBytes: currentTotal,
+                totalBytes,
+                currentFile: file.name,
+                mode: 'relay'
+              });
+
+              if (now - lastAck >= ACK_INTERVAL_MS) {
+                lastAck = now;
+                this.sendSignal({
+                  type: 'transfer:progress',
+                  offerId,
+                  targetId,
+                  percent,
+                  speedBps,
+                  etaSeconds,
+                  transferredBytes: currentTotal,
+                  totalBytes,
+                  currentFile: file.name
+                });
+              }
+            }
+          };
+
+          xhr.onload = () => {
+            session.xhr = null;
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve();
+            } else {
+              reject(new Error(`HTTP relay failed (${xhr.status})`));
+            }
+          };
+
+          xhr.onerror = () => {
+            session.xhr = null;
+            reject(new Error('HTTP relay network error'));
+          };
+
+          xhr.onabort = () => {
+            session.xhr = null;
+            reject(new Error('Cancelled'));
+          };
+
+          xhr.send(file);
+        });
+
+        completedBytes += file.size;
+      }
+
+      this.sendSignal({
+        type: 'relay:http-done',
+        offerId,
+        targetId,
+        totalBytes
+      });
+
+      this.onProgress({
+        offerId,
+        direction: 'send',
+        percent: 100,
+        speedBps: tracker.sample(totalBytes, totalBytes, startedAt).speedBps,
+        etaSeconds: 0,
+        transferredBytes: totalBytes,
+        totalBytes,
+        currentFile: files[files.length - 1]?.name || '',
+        mode: 'relay'
+      });
+
+      this.onComplete({
+        offerId,
+        direction: 'send',
+        totalBytes,
+        durationMs: Date.now() - startedAt,
+        mode: 'relay'
+      });
+      setTimeout(() => this.cancel(offerId), 1500);
+    } catch (err: any) {
+      if (session.cancelled) return;
+      // If HTTP streaming pipe returned an error (e.g. proxy blocked PUT), fall back to binary WS relay
+      const msg = String(err?.message || '');
+      if (msg.includes('HTTP relay') || msg.includes('network error')) {
+        session.usingRelay = false; // allow WS relay to take over
+        this.startWsRelaySend(offerId, targetId, files, session);
+        return;
+      }
+      this.onError({ offerId, error: msg || 'Transfer interrupted' });
+      this.cancel(offerId);
+    }
+  }
+
+  /** Receiver handles HTTP streaming file ready notification. Zero JS RAM! */
+  handleRelayHttpReady(msg: any) {
+    const offerId = msg.offerId;
+    if (!offerId) return;
+
+    const s = this.sessions.get(offerId);
+    if (s && !s.usingRelay) {
+      s.usingRelay = true;
+      if (s.fallbackTimer) {
+        window.clearTimeout(s.fallbackTimer);
+        s.fallbackTimer = null;
+      }
+      try { s.dc?.close(); } catch {}
+      try { s.pc?.close(); } catch {}
+    }
+
+    let state = this.httpReceivers.get(offerId);
+    if (!state) {
+      state = {
+        savedFiles: [],
+        totalBytes: Number(msg.totalBytes) || 0,
+        startedAt: Date.now()
+      };
+      this.httpReceivers.set(offerId, state);
+    }
+    const name = msg.name || 'nexadrop-file';
+    const size = Number(msg.size) || 0;
+    const mime = msg.mime || 'application/octet-stream';
+    const index = Number(msg.index) || 0;
+    state.savedFiles.push({ name, size });
+
+    const params = new URLSearchParams({ name, size: String(size), mime });
+    const downloadUrl = `/api/relay/${encodeURIComponent(offerId)}/${index}?${params.toString()}`;
+    this.triggerUrlDownload(downloadUrl, name);
+
+    this.onProgress({
+      offerId,
+      direction: 'receive',
+      percent: 1,
+      speedBps: 0,
+      etaSeconds: null,
+      transferredBytes: 0,
+      totalBytes: state.totalBytes,
+      currentFile: name,
+      mode: 'relay'
+    });
+  }
+
+  handleRelayHttpDone(msg: any) {
+    const offerId = msg.offerId;
+    const state = this.httpReceivers.get(offerId);
+    const total = Number(msg.totalBytes) || state?.totalBytes || 0;
+    const savedFiles = state?.savedFiles || [];
+    const durationMs = state ? Date.now() - state.startedAt : 0;
+
+    this.onProgress({
+      offerId,
+      direction: 'receive',
+      percent: 100,
+      speedBps: durationMs > 0 ? total / (durationMs / 1000) : 0,
+      etaSeconds: 0,
+      transferredBytes: total,
+      totalBytes: total,
+      currentFile: savedFiles[savedFiles.length - 1]?.name || '',
+      mode: 'relay'
+    });
+
+    this.onComplete({
+      offerId,
+      direction: 'receive',
+      totalBytes: total,
+      durationMs,
+      mode: 'relay',
+      savedFiles
+    });
+    this.httpReceivers.delete(offerId);
+    this.cancel(offerId);
+  }
+
+  /**
+   * Secondary fallback: binary WebSocket relay (128 KB raw binary frames).
    */
   private async startWsRelaySend(offerId: string, targetId: string, files: File[], session: ActiveSession) {
     if (session.cancelled || session.usingRelay) return;
@@ -268,12 +528,8 @@ export class WebRtcTransferManager {
       window.clearTimeout(session.fallbackTimer);
       session.fallbackTimer = null;
     }
-    try {
-      session.dc?.close();
-    } catch {}
-    try {
-      session.pc?.close();
-    } catch {}
+    try { session.dc?.close(); } catch {}
+    try { session.pc?.close(); } catch {}
     session.pc = null;
     session.dc = null;
 
@@ -299,18 +555,6 @@ export class WebRtcTransferManager {
           size: file.size,
           mime: file.type || 'application/octet-stream',
           totalBytes
-        });
-
-        this.onProgress({
-          offerId,
-          direction: 'send',
-          percent: totalBytes > 0 ? Math.min(100, (maxReportedBytes / totalBytes) * 100) : 0,
-          speedBps: 0,
-          etaSeconds: null,
-          transferredBytes: maxReportedBytes,
-          totalBytes,
-          currentFile: file.name,
-          mode: 'relay'
         });
 
         let offset = 0;
@@ -343,8 +587,7 @@ export class WebRtcTransferManager {
           const now = Date.now();
           if (now - lastReport >= PROGRESS_INTERVAL_MS || pushedBytes === totalBytes) {
             lastReport = now;
-            // Subtract bytes still sitting in local WS send buffer so progress matches reality
-            const flushedBytes = Math.max(0, pushedBytes - ws.bufferedAmount);
+            const flushedBytes = Math.max(0, pushedBytes - Math.min(ws.bufferedAmount, pushedBytes));
             maxReportedBytes = Math.max(maxReportedBytes, session.rxSyncedBytes, flushedBytes);
             const { speedBps, etaSeconds } = tracker.sample(maxReportedBytes, totalBytes, startedAt, now);
             this.onProgress({
@@ -360,8 +603,7 @@ export class WebRtcTransferManager {
             });
           }
 
-          // Yield to UI loop only occasionally (~every 20ms) instead of every single chunk
-          if (now - lastYield >= 20) {
+          if (now - lastYield >= 25) {
             lastYield = now;
             await new Promise((r) => setTimeout(r, 0));
           }
@@ -376,12 +618,11 @@ export class WebRtcTransferManager {
         });
       }
 
-      // Wait for local WS buffer to finish flushing before reporting 100% sent
       const wsFinal = this.getWs();
       if (wsFinal && wsFinal.readyState === WebSocket.OPEN) {
         const drainStart = Date.now();
         while (wsFinal.readyState === WebSocket.OPEN && wsFinal.bufferedAmount > 0 && !session.cancelled) {
-          const flushed = Math.max(0, pushedBytes - wsFinal.bufferedAmount);
+          const flushed = Math.max(0, pushedBytes - Math.min(wsFinal.bufferedAmount, pushedBytes));
           maxReportedBytes = Math.max(maxReportedBytes, session.rxSyncedBytes, flushed);
           const { speedBps, etaSeconds } = tracker.sample(maxReportedBytes, totalBytes, startedAt);
           this.onProgress({
@@ -396,16 +637,11 @@ export class WebRtcTransferManager {
             mode: 'relay'
           });
           if (Date.now() - drainStart > 30000) break;
-          await new Promise((r) => setTimeout(r, 50));
+          await new Promise((r) => setTimeout(r, 60));
         }
       }
 
-      this.sendSignal({
-        type: 'relay:done',
-        offerId,
-        targetId,
-        totalBytes
-      });
+      this.sendSignal({ type: 'relay:done', offerId, targetId, totalBytes });
 
       this.onProgress({
         offerId,
@@ -437,17 +673,18 @@ export class WebRtcTransferManager {
 
   /**
    * Sender starts WebRTC connection AFTER the receiver explicitly clicks Accept.
-   * Automatically falls back to fast binary WS relay if ICE takes > 4.5s.
+   * Falls back quickly (3.5s) to Zero-RAM HTTP streaming pipe if direct P2P doesn't open.
    */
   async startSend(offerId: string, targetId: string, files: File[]) {
     const pc = new RTCPeerConnection(RTC_CONFIG);
     const dc = pc.createDataChannel('nexadrop-stream', { ordered: true });
     dc.binaryType = 'arraybuffer';
-    dc.bufferedAmountLowThreshold = DC_BUFFERED_LOW_THRESHOLD;
+    try { dc.bufferedAmountLowThreshold = DC_BUFFERED_LOW_THRESHOLD; } catch {}
 
     const session: ActiveSession = {
       pc,
       dc,
+      xhr: null,
       cancelled: false,
       usingRelay: false,
       fallbackTimer: null,
@@ -456,27 +693,39 @@ export class WebRtcTransferManager {
     };
     this.sessions.set(offerId, session);
 
-    session.fallbackTimer = window.setTimeout(() => {
-      if (!session.cancelled && !session.usingRelay && dc.readyState !== 'open') {
-        this.startWsRelaySend(offerId, targetId, files, session);
+    const triggerFallback = () => {
+      if (!session.cancelled && !session.usingRelay) {
+        this.startHttpStreamSend(offerId, targetId, files, session);
       }
+    };
+
+    session.fallbackTimer = window.setTimeout(() => {
+      if (dc.readyState !== 'open') triggerFallback();
     }, WEBRTC_CONNECT_TIMEOUT_MS);
 
     pc.onicecandidate = (e) => {
       if (e.candidate && !session.usingRelay) {
-        this.sendSignal({
-          type: 'webrtc:ice',
-          offerId,
-          targetId,
-          candidate: e.candidate
-        });
+        this.sendSignal({ type: 'webrtc:ice', offerId, targetId, candidate: e.candidate });
       }
     };
 
     pc.onconnectionstatechange = () => {
       if (session.usingRelay || session.cancelled) return;
-      if (pc.connectionState === 'failed') {
-        this.startWsRelaySend(offerId, targetId, files, session);
+      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+        triggerFallback();
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (session.usingRelay || session.cancelled) return;
+      if (pc.iceConnectionState === 'failed') {
+        triggerFallback();
+      }
+    };
+
+    dc.onerror = () => {
+      if (!session.usingRelay && !session.cancelled) {
+        triggerFallback();
       }
     };
 
@@ -516,29 +765,45 @@ export class WebRtcTransferManager {
       const startedAt = Date.now();
       const tracker = new SpeedTracker(startedAt);
       let lastReport = 0;
-
-      // Pick largest safe chunk size supported by the negotiated SCTP channel
-      const sctpMax = pc.sctp?.maxMessageSize || BASE_CHUNK_SIZE;
-      const maxChunkSize = sctpMax >= 256 * 1024 ? FAST_CHUNK_SIZE : BASE_CHUNK_SIZE;
-      let chunkSize = BASE_CHUNK_SIZE;
+      let chunkSize = SAFE_CHUNK_SIZE;
 
       const waitForBuffer = () =>
         new Promise<void>((resolve) => {
           if (dc.bufferedAmount <= MAX_DC_BUFFERED_AMOUNT || dc.readyState !== 'open') {
             return resolve();
           }
-          const handler = () => {
-            dc.removeEventListener('bufferedamountlow', handler);
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            window.clearTimeout(t);
+            dc.removeEventListener('bufferedamountlow', finish);
             resolve();
           };
-          dc.addEventListener('bufferedamountlow', handler);
+          // Fallback timer prevents Safari/iOS hang if bufferedamountlow doesn't fire
+          const t = window.setTimeout(finish, 200);
+          dc.addEventListener('bufferedamountlow', finish);
         });
+
+      const sendChunkSafe = (buf: ArrayBuffer) => {
+        if (buf.byteLength <= chunkSize) {
+          try {
+            dc.send(buf);
+            return;
+          } catch {
+            // Drop to ultra-safe 16 KB if SCTP rejects 64 KB
+            chunkSize = MIN_CHUNK_SIZE;
+          }
+        }
+        for (let off = 0; off < buf.byteLength; off += chunkSize) {
+          dc.send(buf.slice(off, Math.min(off + chunkSize, buf.byteLength)));
+        }
+      };
 
       try {
         for (let i = 0; i < files.length; i++) {
           if (session.cancelled) throw new Error('Cancelled');
           const file = files[i];
-          const relPath = (file as any).webkitRelativePath || '';
           dc.send(
             JSON.stringify({
               type: 'file-start',
@@ -547,7 +812,7 @@ export class WebRtcTransferManager {
               name: file.name,
               size: file.size,
               mime: file.type || 'application/octet-stream',
-              relativePath: relPath,
+              relativePath: (file as any).webkitRelativePath || '',
               totalBytes
             })
           );
@@ -564,19 +829,15 @@ export class WebRtcTransferManager {
             mode: 'webrtc'
           });
 
-          // Double-buffered pipelined read for max Wi-Fi / LAN throughput
           let offset = 0;
           let nextSlicePromise: Promise<ArrayBuffer> | null =
             file.size > 0 ? file.slice(0, Math.min(chunkSize, file.size)).arrayBuffer() : null;
 
           while (nextSlicePromise) {
-            if (session.cancelled || dc.readyState !== 'open') throw new Error('Cancelled');
+            if (session.cancelled || dc.readyState !== 'open') throw new Error('DataChannel closed');
             await waitForBuffer();
             const slice = await nextSlicePromise;
             offset += slice.byteLength;
-
-            // Scale up chunk size once buffer is healthy
-            chunkSize = dc.bufferedAmount < 2 * 1024 * 1024 ? maxChunkSize : BASE_CHUNK_SIZE;
 
             if (offset < file.size) {
               nextSlicePromise = file
@@ -586,13 +847,13 @@ export class WebRtcTransferManager {
               nextSlicePromise = null;
             }
 
-            dc.send(slice);
+            sendChunkSafe(slice);
             pushedBytes += slice.byteLength;
 
             const now = Date.now();
             if (now - lastReport >= PROGRESS_INTERVAL_MS || pushedBytes === totalBytes) {
               lastReport = now;
-              const flushedBytes = Math.max(0, pushedBytes - dc.bufferedAmount);
+              const flushedBytes = Math.max(0, pushedBytes - Math.min(dc.bufferedAmount, pushedBytes));
               maxReportedBytes = Math.max(maxReportedBytes, session.rxSyncedBytes, flushedBytes);
               const { speedBps, etaSeconds } = tracker.sample(maxReportedBytes, totalBytes, startedAt, now);
               this.onProgress({
@@ -612,7 +873,6 @@ export class WebRtcTransferManager {
           dc.send(JSON.stringify({ type: 'file-end', index: i, name: file.name }));
         }
 
-        // Wait briefly for DC buffer to drain and receiver to confirm receipt
         const doneAckPromise = new Promise<void>((resolve) => {
           session.remoteDoneResolver = resolve;
           window.setTimeout(resolve, 4000);
@@ -620,7 +880,7 @@ export class WebRtcTransferManager {
         dc.send(JSON.stringify({ type: 'all-done', totalBytes }));
 
         while (dc.readyState === 'open' && dc.bufferedAmount > 0 && !session.cancelled) {
-          const flushed = Math.max(0, pushedBytes - dc.bufferedAmount);
+          const flushed = Math.max(0, pushedBytes - Math.min(dc.bufferedAmount, pushedBytes));
           maxReportedBytes = Math.max(maxReportedBytes, session.rxSyncedBytes, flushed);
           const { speedBps, etaSeconds } = tracker.sample(maxReportedBytes, totalBytes, startedAt);
           this.onProgress({
@@ -662,31 +922,28 @@ export class WebRtcTransferManager {
         });
         setTimeout(() => this.cancel(offerId), 1500);
       } catch (err: any) {
-        if (!session.cancelled) {
-          this.onError({ offerId, error: err?.message || 'Transfer interrupted' });
-        }
-        this.cancel(offerId);
+        if (session.cancelled) return;
+        // Seamless automatic fallback to Zero-RAM HTTP streaming pipe if DataChannel drops mid-send
+        triggerFallback();
       }
     };
 
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    this.sendSignal({
-      type: 'webrtc:offer',
-      offerId,
-      targetId,
-      sdp: pc.localDescription
-    });
+    try {
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      this.sendSignal({ type: 'webrtc:offer', offerId, targetId, sdp: pc.localDescription });
+    } catch {
+      triggerFallback();
+    }
   }
 
-  /**
-   * Receiver handles incoming WebRTC offer AFTER clicking Accept.
-   */
+  /** Receiver handles incoming WebRTC offer AFTER clicking Accept. */
   async handleOffer(offerId: string, fromId: string, sdp: RTCSessionDescriptionInit, expectedFiles: FileMeta[]) {
     const pc = new RTCPeerConnection(RTC_CONFIG);
     const session: ActiveSession = {
       pc,
       dc: null,
+      xhr: null,
       cancelled: false,
       usingRelay: false,
       fallbackTimer: null,
@@ -697,12 +954,7 @@ export class WebRtcTransferManager {
 
     pc.onicecandidate = (e) => {
       if (e.candidate && !session.usingRelay) {
-        this.sendSignal({
-          type: 'webrtc:ice',
-          offerId,
-          targetId: fromId,
-          candidate: e.candidate
-        });
+        this.sendSignal({ type: 'webrtc:ice', offerId, targetId: fromId, candidate: e.candidate });
       }
     };
 
@@ -740,17 +992,7 @@ export class WebRtcTransferManager {
         if (now - lastAck >= ACK_INTERVAL_MS && dc.readyState === 'open') {
           lastAck = now;
           try {
-            dc.send(
-              JSON.stringify({
-                type: 'rx-progress',
-                percent,
-                speedBps,
-                etaSeconds,
-                transferredBytes,
-                totalBytes,
-                currentFile
-              })
-            );
+            dc.send(JSON.stringify({ type: 'rx-progress', percent, speedBps, etaSeconds, transferredBytes, totalBytes, currentFile }));
           } catch {}
         }
       }
@@ -767,11 +1009,7 @@ export class WebRtcTransferManager {
         if (session.cancelled) return;
         if (typeof msg.data === 'string') {
           let ctrl: any;
-          try {
-            ctrl = JSON.parse(msg.data);
-          } catch {
-            return;
-          }
+          try { ctrl = JSON.parse(msg.data); } catch { return; }
           if (ctrl.type === 'file-start') {
             currentMeta = {
               name: ctrl.name || 'nexadrop-file',
@@ -799,9 +1037,7 @@ export class WebRtcTransferManager {
             currentMeta = null;
           } else if (ctrl.type === 'all-done') {
             if (dc.readyState === 'open') {
-              try {
-                dc.send(JSON.stringify({ type: 'rx-done', transferredBytes }));
-              } catch {}
+              try { dc.send(JSON.stringify({ type: 'rx-done', transferredBytes })); } catch {}
             }
             this.onProgress({
               offerId,
@@ -840,12 +1076,7 @@ export class WebRtcTransferManager {
     await pc.setRemoteDescription(new RTCSessionDescription(sdp));
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
-    this.sendSignal({
-      type: 'webrtc:answer',
-      offerId,
-      targetId: fromId,
-      sdp: pc.localDescription
-    });
+    this.sendSignal({ type: 'webrtc:answer', offerId, targetId: fromId, sdp: pc.localDescription });
   }
 
   handleRelayStart(msg: any) {
@@ -945,7 +1176,6 @@ export class WebRtcTransferManager {
     this.pushRelayBytes(decoded.offerId, decoded.payload);
   }
 
-  // Backward-compatible base64 relay chunk handler
   handleRelayChunk(msg: any) {
     if (typeof msg.data !== 'string' || !msg.offerId) return;
     this.pushRelayBytes(msg.offerId, base64ToArrayBuffer(msg.data));
@@ -997,8 +1227,6 @@ export class WebRtcTransferManager {
   async handleIce(offerId: string, candidate: RTCIceCandidateInit) {
     const s = this.sessions.get(offerId);
     if (!s || !s.pc || s.usingRelay) return;
-    try {
-      await s.pc.addIceCandidate(new RTCIceCandidate(candidate));
-    } catch {}
+    try { await s.pc.addIceCandidate(new RTCIceCandidate(candidate)); } catch {}
   }
 }

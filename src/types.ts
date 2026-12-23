@@ -68,6 +68,7 @@ export interface AppSettings {
   alwaysAsk: boolean; // ON by default!
   soundEnabled: boolean;
   notificationsEnabled: boolean;
+  compressVideos: boolean; // Smart HD video compression ON by default
 }
 
 export interface TransferHistoryItem {
