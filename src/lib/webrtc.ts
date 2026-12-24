@@ -16,7 +16,9 @@ const DC_BUFFERED_LOW_THRESHOLD = !isLikelySafari && !isMobileDevice ? 2 * 1024 
 const MAX_WS_BUFFERED_AMOUNT = 3 * 1024 * 1024; // 3 MB WS send buffer cap
 const WS_BUFFERED_RESUME_AMOUNT = 1 * 1024 * 1024; // Resume pushing WS chunks below 1 MB
 const WEBRTC_CONNECT_TIMEOUT_MS = 3500; // Fall back quickly to zero-RAM HTTP streaming pipe if P2P doesn't open
-const LARGE_FILE_HTTP_THRESHOLD = 100 * 1024 * 1024; // >= 100 MB: skip in-RAM WebRTC chunks[] & stream directly via HTTP pipe
+const LARGE_FILE_HTTP_THRESHOLD = 50 * 1024 * 1024; // >= 50 MB: skip in-RAM WebRTC chunks[] & use resumable chunked relay
+const RESUME_CHUNK_SIZE = 3 * 1024 * 1024; // 3 MB resumable HTTP chunks
+const MAX_CHUNK_RETRIES = 15; // Survives extended app switching & flaky cellular drops
 const MAX_HTTP_RETRIES = 3;
 const PROGRESS_INTERVAL_MS = 120;
 const ACK_INTERVAL_MS = 300;
@@ -288,11 +290,258 @@ export class WebRtcTransferManager {
   }
 
   /**
-   * Primary high-speed fallback: Zero-RAM HTTP streaming pipe through server/index.js.
-   * Streams directly from sender disk → server pipe → receiver browser download manager.
-   * No ArrayBuffer accumulation, works for multi-GB videos on iPhone/Android!
+   * Wait briefly before retrying a dropped chunk, waking up immediately when
+   * the user returns to the app (visibilitychange) or comes back online.
+   */
+  private waitForRetry(delayMs: number, session: ActiveSession): Promise<void> {
+    if (session.cancelled) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        window.clearTimeout(t);
+        window.removeEventListener('online', finish);
+        document.removeEventListener('visibilitychange', onVis);
+        resolve();
+      };
+      const onVis = () => {
+        if (document.visibilityState === 'visible') finish();
+      };
+      const t = window.setTimeout(finish, delayMs);
+      window.addEventListener('online', finish, { once: true });
+      document.addEventListener('visibilitychange', onVis);
+    });
+  }
+
+  private async fetchChunkedStatus(offerId: string, index: number): Promise<number | null> {
+    try {
+      const res = await fetch(`/api/relay-chunk/${encodeURIComponent(offerId)}/${index}/status`, {
+        cache: 'no-store'
+      });
+      if (!res.ok) return null;
+      const data = await res.json();
+      return typeof data?.receivedBytes === 'number' ? data.receivedBytes : 0;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Primary high-speed resumable fallback: Chunked HTTP Relay (/api/relay-chunk/:offerId/:index).
+   * Uploads in 3 MB chunks with exact byte-offset resume, so switching apps or losing Wi-Fi
+   * resumes right where it left off instead of restarting from 0%.
    */
   private async startHttpStreamSend(offerId: string, targetId: string, files: File[], session: ActiveSession) {
+    if (session.cancelled || session.usingRelay) return;
+    session.usingRelay = true;
+    if (session.fallbackTimer) {
+      window.clearTimeout(session.fallbackTimer);
+      session.fallbackTimer = null;
+    }
+    try { session.dc?.close(); } catch {}
+    try { session.pc?.close(); } catch {}
+    session.pc = null;
+    session.dc = null;
+
+    const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+    let completedBytes = 0;
+    const startedAt = Date.now();
+    const tracker = new SpeedTracker(startedAt);
+    let lastReport = 0;
+    let lastAck = 0;
+
+    try {
+      for (let i = 0; i < files.length; i++) {
+        if (session.cancelled) throw new Error('Cancelled');
+        const file = files[i];
+        const mime = file.type || 'application/octet-stream';
+
+        // Tell receiver to open its native resumable download stream once
+        this.sendSignal({
+          type: 'relay:http-ready',
+          offerId,
+          targetId,
+          index: i,
+          totalFiles: files.length,
+          name: file.name,
+          size: file.size,
+          mime,
+          totalBytes,
+          chunked: true
+        });
+
+        let offset = 0;
+        // Check if server already has part of this file from before a reconnect
+        const existingOffset = await this.fetchChunkedStatus(offerId, i);
+        if (typeof existingOffset === 'number' && existingOffset > 0 && existingOffset <= file.size) {
+          offset = existingOffset;
+        }
+
+        const reportProgress = (loadedBytes: number, force = false) => {
+          const now = Date.now();
+          const currentTotal = completedBytes + Math.min(file.size, loadedBytes);
+          if (!force && now - lastReport < PROGRESS_INTERVAL_MS && currentTotal < totalBytes) return;
+          lastReport = now;
+          const { speedBps, etaSeconds } = tracker.sample(currentTotal, totalBytes, startedAt, now);
+          const percent = totalBytes > 0 ? Math.min(99.9, (currentTotal / totalBytes) * 100) : 100;
+          this.onProgress({
+            offerId,
+            direction: 'send',
+            percent,
+            speedBps,
+            etaSeconds,
+            transferredBytes: currentTotal,
+            totalBytes,
+            currentFile: file.name,
+            mode: 'relay'
+          });
+          if (force || now - lastAck >= ACK_INTERVAL_MS) {
+            lastAck = now;
+            this.sendSignal({
+              type: 'transfer:progress',
+              offerId,
+              targetId,
+              percent,
+              speedBps,
+              etaSeconds,
+              transferredBytes: currentTotal,
+              totalBytes,
+              currentFile: file.name
+            });
+          }
+        };
+
+        let consecutiveFailures = 0;
+        // Handle 0-byte files cleanly with one empty chunk
+        while (offset < file.size || (file.size === 0 && offset === 0)) {
+          if (session.cancelled) throw new Error('Cancelled');
+          const chunkEnd = Math.min(offset + RESUME_CHUNK_SIZE, file.size);
+          const blob = file.size > 0 ? file.slice(offset, chunkEnd) : new Blob([]);
+          const params = new URLSearchParams({
+            offset: String(offset),
+            size: String(file.size),
+            name: file.name,
+            mime
+          });
+          const chunkUrl = `/api/relay-chunk/${encodeURIComponent(offerId)}/${i}?${params.toString()}`;
+
+          try {
+            const result = await new Promise<{ receivedBytes: number }>((resolve, reject) => {
+              const xhr = new XMLHttpRequest();
+              session.xhr = xhr;
+              xhr.open('POST', chunkUrl, true);
+              xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+              xhr.setRequestHeader('X-Chunk-Offset', String(offset));
+              xhr.setRequestHeader('X-File-Size', String(file.size));
+              xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+              xhr.setRequestHeader('X-File-Mime', mime);
+
+              xhr.upload.onprogress = (ev) => {
+                if (session.cancelled) return;
+                reportProgress(offset + (ev.loaded || 0));
+              };
+
+              xhr.onload = () => {
+                session.xhr = null;
+                let json: any = null;
+                try { json = JSON.parse(xhr.responseText || '{}'); } catch {}
+                if (xhr.status >= 200 && xhr.status < 300) {
+                  resolve({ receivedBytes: typeof json?.receivedBytes === 'number' ? json.receivedBytes : chunkEnd });
+                } else if (xhr.status === 409 && typeof json?.receivedBytes === 'number') {
+                  // Server tells us exact byte offset to resume from
+                  resolve({ receivedBytes: json.receivedBytes });
+                } else {
+                  const err: any = new Error(`Chunk relay failed (${xhr.status})`);
+                  err.status = xhr.status;
+                  reject(err);
+                }
+              };
+
+              xhr.onerror = () => {
+                session.xhr = null;
+                reject(new Error('Network error while uploading chunk'));
+              };
+
+              xhr.onabort = () => {
+                session.xhr = null;
+                reject(new Error('Cancelled'));
+              };
+
+              xhr.send(blob);
+            });
+
+            offset = result.receivedBytes;
+            consecutiveFailures = 0;
+            reportProgress(offset, offset >= file.size);
+            if (file.size === 0) break;
+          } catch (err: any) {
+            if (session.cancelled) throw err;
+            // If server doesn't have /api/relay-chunk yet, fall back to live PUT streaming pipe
+            if (err?.status && [404, 405, 501].includes(err.status)) {
+              session.usingRelay = false;
+              await this.startLegacyPutStreamSend(offerId, targetId, files, session);
+              return;
+            }
+            if (err?.status === 403 || err?.status === 413) {
+              throw err;
+            }
+
+            consecutiveFailures++;
+            if (consecutiveFailures > MAX_CHUNK_RETRIES) {
+              throw new Error('Transfer paused too long — please try again');
+            }
+            const delayMs = Math.min(5000, 1000 * Math.pow(1.5, consecutiveFailures - 1));
+            await this.waitForRetry(delayMs, session);
+            if (session.cancelled) throw new Error('Cancelled');
+            const synced = await this.fetchChunkedStatus(offerId, i);
+            if (typeof synced === 'number' && synced >= 0 && synced <= file.size) {
+              offset = synced;
+            }
+          }
+        }
+
+        completedBytes += file.size;
+      }
+
+      this.sendSignal({
+        type: 'relay:http-done',
+        offerId,
+        targetId,
+        totalBytes
+      });
+
+      this.onProgress({
+        offerId,
+        direction: 'send',
+        percent: 100,
+        speedBps: tracker.sample(totalBytes, totalBytes, startedAt).speedBps,
+        etaSeconds: 0,
+        transferredBytes: totalBytes,
+        totalBytes,
+        currentFile: files[files.length - 1]?.name || '',
+        mode: 'relay'
+      });
+
+      this.onComplete({
+        offerId,
+        direction: 'send',
+        totalBytes,
+        durationMs: Date.now() - startedAt,
+        mode: 'relay'
+      });
+      setTimeout(() => this.cancel(offerId), 1500);
+    } catch (err: any) {
+      if (session.cancelled) return;
+      this.onError({ offerId, error: String(err?.message || 'Transfer interrupted') });
+      this.cancel(offerId);
+    }
+  }
+
+  /**
+   * Legacy zero-RAM HTTP streaming pipe through server/index.js (used if /api/relay-chunk is unavailable).
+   */
+  private async startLegacyPutStreamSend(offerId: string, targetId: string, files: File[], session: ActiveSession) {
     if (session.cancelled || session.usingRelay) return;
     session.usingRelay = true;
     if (session.fallbackTimer) {
@@ -530,13 +779,14 @@ export class WebRtcTransferManager {
     const size = Number(msg.size) || 0;
     const mime = msg.mime || 'application/octet-stream';
     const index = Number(msg.index) || 0;
-    if (!state.savedFiles.some((f) => f.name === name && f.size === size)) {
+    const isAlreadyQueued = state.savedFiles.some((f) => f.name === name && f.size === size);
+    if (!isAlreadyQueued) {
       state.savedFiles.push({ name, size });
+      const params = new URLSearchParams({ name, size: String(size), mime });
+      const endpoint = msg.chunked ? '/api/relay-chunk' : '/api/relay';
+      const downloadUrl = `${endpoint}/${encodeURIComponent(offerId)}/${index}?${params.toString()}`;
+      this.triggerUrlDownload(downloadUrl, name);
     }
-
-    const params = new URLSearchParams({ name, size: String(size), mime });
-    const downloadUrl = `/api/relay/${encodeURIComponent(offerId)}/${index}?${params.toString()}`;
-    this.triggerUrlDownload(downloadUrl, name);
 
     this.onProgress({
       offerId,

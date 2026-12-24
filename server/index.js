@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -77,7 +78,7 @@ export function startServer(options = {}) {
   app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-File-Name,X-File-Size,X-File-Mime');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type,X-File-Name,X-File-Size,X-File-Mime,X-Chunk-Offset,Range');
     if (req.method === 'OPTIONS') return res.sendStatus(204);
     next();
   });
@@ -86,6 +87,55 @@ export function startServer(options = {}) {
   const peers = new Map(); // peerId -> { ws, profile, remoteIp, connectedAt }
   const activeOffers = new Map(); // offerId -> { senderId, receiverId, status, createdAt }
   const httpRelayStreams = new Map(); // `${offerId}:${fileIndex}` -> { uploadReq, uploadRes, downloadRes, timer, meta, done }
+  const chunkedRelays = new Map(); // `${offerId}:${fileIndex}` -> { filePath, receivedBytes, size, name, mime, complete, updatedAt, events, cleanupTimer }
+
+  const relayTmpDir = path.join(os.tmpdir(), 'nexadrop-relay');
+  try {
+    fs.mkdirSync(relayTmpDir, { recursive: true });
+    // Clear any leftover temp files from previous runs
+    for (const f of fs.readdirSync(relayTmpDir)) {
+      try { fs.unlinkSync(path.join(relayTmpDir, f)); } catch {}
+    }
+  } catch {}
+
+  const MAX_SINGLE_RELAY_BYTES = 5 * 1024 * 1024 * 1024; // 5 GB safety cap per file
+  const safeRelayFilePath = (key) => {
+    const hash = crypto.createHash('sha256').update(key).digest('hex').slice(0, 24);
+    return path.join(relayTmpDir, `${hash}.part`);
+  };
+
+  const cleanupChunkedRelay = (key) => {
+    const entry = chunkedRelays.get(key);
+    if (!entry) return;
+    if (entry.cleanupTimer) clearTimeout(entry.cleanupTimer);
+    chunkedRelays.delete(key);
+    try { fs.unlinkSync(entry.filePath); } catch {}
+  };
+
+  const getOrCreateChunkedRelay = (key, meta = {}) => {
+    let entry = chunkedRelays.get(key);
+    if (!entry) {
+      entry = {
+        filePath: safeRelayFilePath(key),
+        receivedBytes: 0,
+        size: Math.max(0, Number(meta.size) || 0),
+        name: String(meta.name || 'nexadrop-file'),
+        mime: String(meta.mime || 'application/octet-stream'),
+        complete: false,
+        updatedAt: Date.now(),
+        events: new EventEmitter(),
+        cleanupTimer: null
+      };
+      entry.events.setMaxListeners(20);
+      chunkedRelays.set(key, entry);
+    } else {
+      if (meta.name) entry.name = String(meta.name);
+      if (meta.mime) entry.mime = String(meta.mime);
+      if (meta.size > 0 && entry.size === 0) entry.size = Number(meta.size);
+      entry.updatedAt = Date.now();
+    }
+    return entry;
+  };
 
   const cleanupRelayKey = (key) => {
     const entry = httpRelayStreams.get(key);
@@ -94,12 +144,16 @@ export function startServer(options = {}) {
     httpRelayStreams.delete(key);
   };
 
-  // Prune stale offers every 30s (keep accepted offers alive up to 30 min for large videos / backgrounding)
+  // Prune stale offers & temp chunk files every 30s (accepted offers stay alive 30 min)
   const cleanupTimer = setInterval(() => {
     const now = Date.now();
     for (const [offerId, offer] of activeOffers.entries()) {
       const ttl = offer.status === 'accepted' ? 30 * 60 * 1000 : 10 * 60 * 1000;
       if (now - offer.createdAt > ttl) activeOffers.delete(offerId);
+    }
+    for (const [key, entry] of chunkedRelays.entries()) {
+      const ttl = entry.complete ? 10 * 60 * 1000 : 30 * 60 * 1000;
+      if (now - entry.updatedAt > ttl) cleanupChunkedRelay(key);
     }
   }, 30000);
   cleanupTimer.unref?.();
@@ -141,6 +195,237 @@ export function startServer(options = {}) {
 
   app.get('/api/health', (req, res) => {
     res.json({ ok: true, uptime: process.uptime(), peers: peers.size });
+  });
+
+  // ---- Resumable Chunked HTTP Relay (survives app switching & drops!) ----
+  app.get('/api/relay-chunk/:offerId/:fileIndex/status', (req, res) => {
+    const { offerId, fileIndex } = req.params;
+    const offer = activeOffers.get(offerId);
+    if (!offer || offer.status !== 'accepted') {
+      return res.status(403).json({ ok: false, error: 'Offer not accepted' });
+    }
+    const key = `${offerId}:${fileIndex}`;
+    const entry = chunkedRelays.get(key);
+    if (!entry) {
+      return res.json({ ok: true, receivedBytes: 0, size: 0, complete: false });
+    }
+    entry.updatedAt = Date.now();
+    res.json({
+      ok: true,
+      receivedBytes: entry.receivedBytes,
+      size: entry.size,
+      complete: entry.complete,
+      name: entry.name,
+      mime: entry.mime
+    });
+  });
+
+  app.post('/api/relay-chunk/:offerId/:fileIndex', (req, res) => {
+    const { offerId, fileIndex } = req.params;
+    const offer = activeOffers.get(offerId);
+    if (!offer || offer.status !== 'accepted') {
+      req.resume();
+      return res.status(403).json({ ok: false, error: 'Offer not accepted' });
+    }
+
+    const offset = Math.max(0, Number(req.query.offset ?? req.headers['x-chunk-offset'] ?? 0));
+    const size = Math.max(0, Number(req.query.size ?? req.headers['x-file-size'] ?? 0));
+    const name = String(req.query.name || req.headers['x-file-name'] || 'nexadrop-file');
+    const mime = String(req.query.mime || req.headers['x-file-mime'] || 'application/octet-stream');
+
+    if (size > MAX_SINGLE_RELAY_BYTES) {
+      req.resume();
+      return res.status(413).json({ ok: false, error: 'File exceeds 5 GB relay cap' });
+    }
+
+    const key = `${offerId}:${fileIndex}`;
+    const entry = getOrCreateChunkedRelay(key, { name, size, mime });
+
+    // Idempotent retry: chunk was already written before sender lost connection
+    if (offset < entry.receivedBytes) {
+      req.resume();
+      req.on('end', () => {
+        if (!res.headersSent) {
+          res.json({ ok: true, receivedBytes: entry.receivedBytes, complete: entry.complete });
+        }
+      });
+      return;
+    }
+
+    // Offset ahead of server: tell sender exact offset to resume from
+    if (offset > entry.receivedBytes) {
+      req.resume();
+      return res.status(409).json({ ok: false, receivedBytes: entry.receivedBytes, error: 'Offset mismatch' });
+    }
+
+    const writeStream = fs.createWriteStream(entry.filePath, { flags: entry.receivedBytes === 0 ? 'w' : 'a' });
+    let chunkBytes = 0;
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      try { writeStream.destroy(); } catch {}
+      // Truncate back to last committed byte count on partial failure
+      try { fs.truncateSync(entry.filePath, entry.receivedBytes); } catch {}
+      if (!res.headersSent) {
+        res.status(500).json({ ok: false, receivedBytes: entry.receivedBytes, error: err?.message || 'Chunk write failed' });
+      }
+    };
+
+    req.on('data', (buf) => {
+      chunkBytes += buf.length;
+    });
+    req.on('error', fail);
+    req.on('aborted', () => fail(new Error('Chunk upload aborted')));
+    writeStream.on('error', fail);
+    writeStream.on('finish', () => {
+      if (settled) return;
+      settled = true;
+      entry.receivedBytes += chunkBytes;
+      entry.updatedAt = Date.now();
+      if (entry.size > 0 && entry.receivedBytes >= entry.size) {
+        entry.complete = true;
+      } else if (size === 0 && chunkBytes === 0) {
+        entry.complete = true;
+      }
+      entry.events.emit('progress');
+      if (!res.headersSent) {
+        res.json({ ok: true, receivedBytes: entry.receivedBytes, complete: entry.complete });
+      }
+    });
+
+    req.pipe(writeStream);
+  });
+
+  app.get('/api/relay-chunk/:offerId/:fileIndex', (req, res) => {
+    const { offerId, fileIndex } = req.params;
+    const offer = activeOffers.get(offerId);
+    if (!offer || offer.status !== 'accepted') {
+      return res.status(403).send('Offer not accepted');
+    }
+
+    const key = `${offerId}:${fileIndex}`;
+    const name = String(req.query.name || 'nexadrop-file');
+    const size = Math.max(0, Number(req.query.size || 0));
+    const mime = String(req.query.mime || 'application/octet-stream');
+    const entry = getOrCreateChunkedRelay(key, { name, size, mime });
+
+    const safeName = path.basename(String(entry.name || 'nexadrop-file')).replace(/[\r\n"]/g, '_');
+    const encodedName = encodeURIComponent(safeName);
+    const totalSize = entry.size;
+
+    // Parse optional HTTP Range header for native browser resume
+    let startByte = 0;
+    let endByte = totalSize > 0 ? totalSize - 1 : Infinity;
+    const rangeHeader = req.headers.range;
+    let isPartial = false;
+
+    if (rangeHeader && totalSize > 0) {
+      const m = /^bytes=(\d*)-(\d*)$/i.exec(String(rangeHeader).trim());
+      if (m) {
+        const rawStart = m[1] ? Number(m[1]) : 0;
+        const rawEnd = m[2] ? Number(m[2]) : totalSize - 1;
+        if (rawStart < totalSize && rawStart <= rawEnd) {
+          startByte = rawStart;
+          endByte = Math.min(rawEnd, totalSize - 1);
+          isPartial = true;
+        }
+      }
+    }
+
+    res.setHeader('Content-Type', entry.mime || 'application/octet-stream');
+    res.setHeader('Content-Disposition', `attachment; filename="${safeName}"; filename*=UTF-8''${encodedName}`);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Accel-Buffering', 'no');
+
+    if (isPartial) {
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${startByte}-${endByte}/${totalSize}`);
+      res.setHeader('Content-Length', String(endByte - startByte + 1));
+    } else {
+      res.status(200);
+      if (totalSize > 0) {
+        res.setHeader('Content-Length', String(totalSize));
+      }
+    }
+
+    req.setTimeout(0);
+    res.setTimeout(0);
+
+    let cursor = startByte;
+    let reading = false;
+    let closed = false;
+    let idleTimer = null;
+
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (!closed && !res.writableEnded) {
+          closed = true;
+          entry.events.off('progress', pump);
+          res.end();
+        }
+      }, 180_000); // 3-minute wait for paused/backgrounded sender
+    };
+
+    const cleanup = () => {
+      closed = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      entry.events.off('progress', pump);
+    };
+
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+
+    const pump = () => {
+      if (closed || reading || res.writableEnded) return;
+      const limit = Math.min(entry.receivedBytes - 1, endByte);
+
+      if (cursor > endByte && Number.isFinite(endByte)) {
+        cleanup();
+        res.end();
+        return;
+      }
+
+      if (cursor > limit) {
+        if (entry.complete) {
+          cleanup();
+          res.end();
+          // Keep temp file 5 min after completion in case browser issues a follow-up Range request
+          if (entry.cleanupTimer) clearTimeout(entry.cleanupTimer);
+          entry.cleanupTimer = setTimeout(() => cleanupChunkedRelay(key), 5 * 60 * 1000);
+        }
+        return;
+      }
+
+      resetIdleTimer();
+      reading = true;
+      const rs = fs.createReadStream(entry.filePath, { start: cursor, end: limit });
+      rs.on('data', (buf) => {
+        cursor += buf.length;
+        if (!res.write(buf)) {
+          rs.pause();
+          res.once('drain', () => {
+            if (!closed) rs.resume();
+          });
+        }
+      });
+      rs.on('end', () => {
+        reading = false;
+        if (!closed) pump();
+      });
+      rs.on('error', () => {
+        reading = false;
+        cleanup();
+        if (!res.writableEnded) res.end();
+      });
+    };
+
+    resetIdleTimer();
+    entry.events.on('progress', pump);
+    pump();
   });
 
   // Zero-RAM HTTP streaming pipe for large videos & files (consent-gated via activeOffers)

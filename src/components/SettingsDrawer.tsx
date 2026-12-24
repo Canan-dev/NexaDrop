@@ -144,8 +144,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 <Zap size={17} />
               </div>
               <div className="ios-row-copy">
-                <h4>Fast Video Compression</h4>
-                <p>Shrink large videos while keeping HD quality</p>
+                <h4>Compress Videos Before Sending</h4>
+                <p>Off sends original instantly; On shrinks size first</p>
               </div>
             </div>
             <button

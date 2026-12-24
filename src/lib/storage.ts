@@ -13,7 +13,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   alwaysAsk: true, // Strictly ON by default!
   soundEnabled: true,
   notificationsEnabled: true,
-  compressVideos: true // Smart HD video compression ON by default!
+  compressVideos: false // Off by default so large videos start sending instantly!
 };
 
 function openDb(): Promise<IDBDatabase | null> {
@@ -227,7 +227,7 @@ export function loadSettings(): AppSettings {
         alwaysAsk: typeof parsed.alwaysAsk === 'boolean' ? parsed.alwaysAsk : true,
         soundEnabled: typeof parsed.soundEnabled === 'boolean' ? parsed.soundEnabled : true,
         notificationsEnabled: typeof parsed.notificationsEnabled === 'boolean' ? parsed.notificationsEnabled : true,
-        compressVideos: typeof parsed.compressVideos === 'boolean' ? parsed.compressVideos : true
+        compressVideos: typeof parsed.compressVideos === 'boolean' ? parsed.compressVideos : false
       };
     }
   } catch {}
