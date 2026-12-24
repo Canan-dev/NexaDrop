@@ -23,6 +23,7 @@ export interface FileMeta {
   type: string;
   relativePath?: string;
   path?: string; // Electron disk path for zero-RAM TCP streaming
+  uri?: string; // Android content:// URI for native TCP streaming
 }
 
 export interface TransferOffer {
