@@ -1,13 +1,23 @@
 import type { FileMeta } from '../types';
 
-const SAFE_CHUNK_SIZE = 64 * 1024; // 64 KB safe across Chrome, iOS Safari, Firefox & Edge
-const MIN_CHUNK_SIZE = 16 * 1024; // 16 KB ultra-safe fallback if a browser rejects 64 KB
+const isLikelySafari =
+  typeof navigator !== 'undefined' &&
+  /Safari/i.test(navigator.userAgent) &&
+  !/Chrome|Chromium|Edg|OPR|Android/i.test(navigator.userAgent);
+const isMobileDevice =
+  typeof navigator !== 'undefined' &&
+  /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+
+const SAFE_CHUNK_SIZE = !isLikelySafari && !isMobileDevice ? 256 * 1024 : 64 * 1024; // 256 KB on desktop Chromium, 64 KB safe on Safari/mobile
+const MIN_CHUNK_SIZE = 16 * 1024; // 16 KB ultra-safe fallback if a browser rejects larger chunks
 const RELAY_CHUNK_SIZE = 128 * 1024; // 128 KB binary WebSocket relay chunks
-const MAX_DC_BUFFERED_AMOUNT = 4 * 1024 * 1024; // 4 MB high-water mark keeps pipe fast without choking Safari
-const DC_BUFFERED_LOW_THRESHOLD = 1 * 1024 * 1024; // 1 MB refill threshold
+const MAX_DC_BUFFERED_AMOUNT = !isLikelySafari && !isMobileDevice ? 8 * 1024 * 1024 : 4 * 1024 * 1024;
+const DC_BUFFERED_LOW_THRESHOLD = !isLikelySafari && !isMobileDevice ? 2 * 1024 * 1024 : 1 * 1024 * 1024;
 const MAX_WS_BUFFERED_AMOUNT = 3 * 1024 * 1024; // 3 MB WS send buffer cap
 const WS_BUFFERED_RESUME_AMOUNT = 1 * 1024 * 1024; // Resume pushing WS chunks below 1 MB
 const WEBRTC_CONNECT_TIMEOUT_MS = 3500; // Fall back quickly to zero-RAM HTTP streaming pipe if P2P doesn't open
+const LARGE_FILE_HTTP_THRESHOLD = 100 * 1024 * 1024; // >= 100 MB: skip in-RAM WebRTC chunks[] & stream directly via HTTP pipe
+const MAX_HTTP_RETRIES = 3;
 const PROGRESS_INTERVAL_MS = 120;
 const ACK_INTERVAL_MS = 300;
 const BLOB_REVOKE_DELAY_MS = 60_000; // 60s so mobile browsers never abort large video downloads
@@ -327,73 +337,120 @@ export class WebRtcTransferManager {
         });
         const uploadUrl = `/api/relay/${encodeURIComponent(offerId)}/${i}?${params.toString()}`;
 
-        await new Promise<void>((resolve, reject) => {
-          const xhr = new XMLHttpRequest();
-          session.xhr = xhr;
-          xhr.open('PUT', uploadUrl, true);
-          xhr.setRequestHeader('Content-Type', mime);
-          xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
-          xhr.setRequestHeader('X-File-Size', String(file.size));
-          xhr.setRequestHeader('X-File-Mime', mime);
+        const uploadOnce = () =>
+          new Promise<void>((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            session.xhr = xhr;
+            xhr.open('PUT', uploadUrl, true);
+            xhr.setRequestHeader('Content-Type', mime);
+            xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+            xhr.setRequestHeader('X-File-Size', String(file.size));
+            xhr.setRequestHeader('X-File-Mime', mime);
 
-          xhr.upload.onprogress = (ev) => {
-            if (session.cancelled) return;
-            const now = Date.now();
-            const currentTotal = completedBytes + (ev.loaded || 0);
-            if (now - lastReport >= PROGRESS_INTERVAL_MS || currentTotal >= totalBytes) {
-              lastReport = now;
-              const { speedBps, etaSeconds } = tracker.sample(currentTotal, totalBytes, startedAt, now);
-              const percent = totalBytes > 0 ? Math.min(99.9, (currentTotal / totalBytes) * 100) : 100;
-              this.onProgress({
-                offerId,
-                direction: 'send',
-                percent,
-                speedBps,
-                etaSeconds,
-                transferredBytes: currentTotal,
-                totalBytes,
-                currentFile: file.name,
-                mode: 'relay'
-              });
-
-              if (now - lastAck >= ACK_INTERVAL_MS) {
-                lastAck = now;
-                this.sendSignal({
-                  type: 'transfer:progress',
+            xhr.upload.onprogress = (ev) => {
+              if (session.cancelled) return;
+              const now = Date.now();
+              const currentTotal = completedBytes + (ev.loaded || 0);
+              if (now - lastReport >= PROGRESS_INTERVAL_MS || currentTotal >= totalBytes) {
+                lastReport = now;
+                const { speedBps, etaSeconds } = tracker.sample(currentTotal, totalBytes, startedAt, now);
+                const percent = totalBytes > 0 ? Math.min(99.9, (currentTotal / totalBytes) * 100) : 100;
+                this.onProgress({
                   offerId,
-                  targetId,
+                  direction: 'send',
                   percent,
                   speedBps,
                   etaSeconds,
                   transferredBytes: currentTotal,
                   totalBytes,
-                  currentFile: file.name
+                  currentFile: file.name,
+                  mode: 'relay'
                 });
+
+                if (now - lastAck >= ACK_INTERVAL_MS) {
+                  lastAck = now;
+                  this.sendSignal({
+                    type: 'transfer:progress',
+                    offerId,
+                    targetId,
+                    percent,
+                    speedBps,
+                    etaSeconds,
+                    transferredBytes: currentTotal,
+                    totalBytes,
+                    currentFile: file.name
+                  });
+                }
               }
+            };
+
+            xhr.onload = () => {
+              session.xhr = null;
+              if (xhr.status >= 200 && xhr.status < 300) {
+                resolve();
+              } else {
+                const err: any = new Error(`HTTP relay failed (${xhr.status})`);
+                err.status = xhr.status;
+                reject(err);
+              }
+            };
+
+            xhr.onerror = () => {
+              session.xhr = null;
+              const err: any = new Error('HTTP relay network error');
+              err.transient = true;
+              reject(err);
+            };
+
+            xhr.onabort = () => {
+              session.xhr = null;
+              reject(new Error('Cancelled'));
+            };
+
+            xhr.send(file);
+          });
+
+        let lastErr: any = null;
+        for (let attempt = 0; attempt <= MAX_HTTP_RETRIES; attempt++) {
+          if (session.cancelled) throw new Error('Cancelled');
+          try {
+            if (attempt > 0) {
+              // Wait until back online or short backoff before retrying
+              await new Promise<void>((r) => {
+                const t = window.setTimeout(r, 1200 * attempt);
+                const onOnline = () => {
+                  window.clearTimeout(t);
+                  window.removeEventListener('online', onOnline);
+                  r();
+                };
+                window.addEventListener('online', onOnline, { once: true });
+              });
+              if (session.cancelled) throw new Error('Cancelled');
+              this.sendSignal({
+                type: 'relay:http-ready',
+                offerId,
+                targetId,
+                index: i,
+                totalFiles: files.length,
+                name: file.name,
+                size: file.size,
+                mime,
+                totalBytes
+              });
             }
-          };
-
-          xhr.onload = () => {
-            session.xhr = null;
-            if (xhr.status >= 200 && xhr.status < 300) {
-              resolve();
-            } else {
-              reject(new Error(`HTTP relay failed (${xhr.status})`));
+            await uploadOnce();
+            lastErr = null;
+            break;
+          } catch (err: any) {
+            lastErr = err;
+            if (session.cancelled) throw err;
+            // Permanent HTTP error (e.g. proxy blocks PUT) — stop retrying so caller can fallback
+            if (err?.status && [403, 404, 405, 501].includes(err.status)) {
+              throw err;
             }
-          };
-
-          xhr.onerror = () => {
-            session.xhr = null;
-            reject(new Error('HTTP relay network error'));
-          };
-
-          xhr.onabort = () => {
-            session.xhr = null;
-            reject(new Error('Cancelled'));
-          };
-
-          xhr.send(file);
-        });
+          }
+        }
+        if (lastErr) throw lastErr;
 
         completedBytes += file.size;
       }
@@ -427,10 +484,15 @@ export class WebRtcTransferManager {
       setTimeout(() => this.cancel(offerId), 1500);
     } catch (err: any) {
       if (session.cancelled) return;
-      // If HTTP streaming pipe returned an error (e.g. proxy blocked PUT), fall back to binary WS relay
       const msg = String(err?.message || '');
-      if (msg.includes('HTTP relay') || msg.includes('network error')) {
-        session.usingRelay = false; // allow WS relay to take over
+      const status = Number(err?.status || 0);
+      // Only fall back to in-RAM WS relay if the server genuinely doesn't support HTTP PUT
+      // AND the payload is small enough not to crash mobile browser memory.
+      const canUseWsFallback =
+        totalBytes < LARGE_FILE_HTTP_THRESHOLD &&
+        [403, 404, 405, 501].includes(status);
+      if (canUseWsFallback) {
+        session.usingRelay = false;
         this.startWsRelaySend(offerId, targetId, files, session);
         return;
       }
@@ -468,7 +530,9 @@ export class WebRtcTransferManager {
     const size = Number(msg.size) || 0;
     const mime = msg.mime || 'application/octet-stream';
     const index = Number(msg.index) || 0;
-    state.savedFiles.push({ name, size });
+    if (!state.savedFiles.some((f) => f.name === name && f.size === size)) {
+      state.savedFiles.push({ name, size });
+    }
 
     const params = new URLSearchParams({ name, size: String(size), mime });
     const downloadUrl = `/api/relay/${encodeURIComponent(offerId)}/${index}?${params.toString()}`;
@@ -676,6 +740,26 @@ export class WebRtcTransferManager {
    * Falls back quickly (3.5s) to Zero-RAM HTTP streaming pipe if direct P2P doesn't open.
    */
   async startSend(offerId: string, targetId: string, files: File[]) {
+    const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
+
+    // For large videos/documents (>= 100 MB), bypass WebRTC in-RAM chunks[] accumulation
+    // and go straight to the zero-RAM HTTP streaming pipe so mobile browsers never crash or reset.
+    if (totalBytes >= LARGE_FILE_HTTP_THRESHOLD) {
+      const session: ActiveSession = {
+        pc: null,
+        dc: null,
+        xhr: null,
+        cancelled: false,
+        usingRelay: false,
+        fallbackTimer: null,
+        rxSyncedBytes: 0,
+        remoteDoneResolver: null
+      };
+      this.sessions.set(offerId, session);
+      this.startHttpStreamSend(offerId, targetId, files, session);
+      return;
+    }
+
     const pc = new RTCPeerConnection(RTC_CONFIG);
     const dc = pc.createDataChannel('nexadrop-stream', { ordered: true });
     dc.binaryType = 'arraybuffer';

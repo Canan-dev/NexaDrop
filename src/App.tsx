@@ -894,6 +894,8 @@ export const App: React.FC = () => {
 
     const sendPingWithZombieCheck = (ws: WebSocket) => {
       if (ws.readyState !== WebSocket.OPEN) return;
+      // Don't aggressively tear down the socket while the tab is backgrounded (OS throttles timers)
+      if (document.visibilityState === 'hidden') return;
       const sentAt = Date.now();
       try {
         ws.send('{"type":"ping"}');
@@ -902,9 +904,9 @@ export const App: React.FC = () => {
         return;
       }
       clearPongTimeout();
-      // Zombie socket check: if no pong within 3s, force close & open a fresh connection
+      // Zombie socket check: if no pong within 3s while visible, force close & open a fresh connection
       pongTimeoutRef.current = window.setTimeout(() => {
-        if (closedByUs) return;
+        if (closedByUs || document.visibilityState === 'hidden') return;
         if (lastPongRef.current < sentAt && wsRef.current === ws) {
           try { ws.close(); } catch {}
           if (reconnectTimer) window.clearTimeout(reconnectTimer);
@@ -958,6 +960,52 @@ export const App: React.FC = () => {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Keep screen awake & warn before closing tab while a transfer or compression is active
+  const isTransferBusy = Boolean(activeBanner || compressionBanner);
+  useEffect(() => {
+    if (!isTransferBusy) return;
+
+    let wakeLock: any = null;
+    let released = false;
+
+    const requestWakeLock = async () => {
+      if (released || document.visibilityState !== 'visible') return;
+      try {
+        const nav = navigator as Navigator & { wakeLock?: { request: (type: string) => Promise<any> } };
+        if (nav.wakeLock) {
+          wakeLock = await nav.wakeLock.request('screen');
+          wakeLock?.addEventListener?.('release', () => {
+            wakeLock = null;
+          });
+        }
+      } catch {}
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && !wakeLock) {
+        requestWakeLock();
+      }
+    };
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+
+    requestWakeLock();
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('beforeunload', handleBeforeUnload);
+
+    return () => {
+      released = true;
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+      try {
+        wakeLock?.release?.();
+      } catch {}
+    };
+  }, [isTransferBusy]);
 
   // Save profile edits synchronously to localStorage + UI, broadcast immediately, then persist to IndexedDB/Electron
   const handleSaveProfile = (updated: UserProfile) => {

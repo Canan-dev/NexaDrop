@@ -94,14 +94,24 @@ export function startServer(options = {}) {
     httpRelayStreams.delete(key);
   };
 
-  // Prune stale offers every 30s
+  // Prune stale offers every 30s (keep accepted offers alive up to 30 min for large videos / backgrounding)
   const cleanupTimer = setInterval(() => {
     const now = Date.now();
     for (const [offerId, offer] of activeOffers.entries()) {
-      if (now - offer.createdAt > 10 * 60 * 1000) activeOffers.delete(offerId);
+      const ttl = offer.status === 'accepted' ? 30 * 60 * 1000 : 10 * 60 * 1000;
+      if (now - offer.createdAt > ttl) activeOffers.delete(offerId);
     }
   }, 30000);
   cleanupTimer.unref?.();
+
+  const hasActiveOffer = (peerId) => {
+    for (const offer of activeOffers.values()) {
+      if (offer.status === 'accepted' && (offer.senderId === peerId || offer.receiverId === peerId)) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   let actualPort = preferredPort;
 
@@ -203,7 +213,7 @@ export function startServer(options = {}) {
           cleanupRelayKey(key);
           if (!res.headersSent) res.status(504).json({ ok: false, error: 'Receiver timed out' });
         }
-      }, 30000);
+      }, 120000);
     } else {
       entry.meta = { name, size, mime };
     }
@@ -236,7 +246,7 @@ export function startServer(options = {}) {
           cleanupRelayKey(key);
           if (!res.headersSent) res.status(504).send('Sender timed out');
         }
-      }, 30000);
+      }, 120000);
     } else if (!entry.meta.name && name) {
       entry.meta = { name, size, mime };
     }
@@ -358,8 +368,10 @@ export function startServer(options = {}) {
     let currentPeerId = null;
 
     ws.isAlive = true;
+    ws.lastPongAt = Date.now();
     ws.on('pong', () => {
       ws.isAlive = true;
+      ws.lastPongAt = Date.now();
     });
 
     // Send server APP_VERSION on every connection / reconnection for zero-reload live updates
@@ -611,6 +623,7 @@ export function startServer(options = {}) {
 
         case 'ping': {
           ws.isAlive = true;
+          ws.lastPongAt = Date.now();
           sendJson(ws, { type: 'pong', ts: Date.now() });
           break;
         }
@@ -631,11 +644,20 @@ export function startServer(options = {}) {
     ws.on('error', removeCurrentPeer);
   });
 
-  // Fast 8-second heartbeat to prune dead sockets when phones switch Wi-Fi ↔ mobile data
+  // Heartbeat: 8s for idle peers, 2-minute grace period for peers with an active transfer
+  // so switching apps on mobile doesn't kill an in-progress session.
   const heartbeat = setInterval(() => {
+    const now = Date.now();
     let pruned = false;
     for (const [id, peer] of peers.entries()) {
       if (!peer.ws.isAlive) {
+        const lastSeen = peer.ws.lastPongAt || peer.connectedAt || now;
+        if (hasActiveOffer(id) && now - lastSeen < 120000) {
+          try {
+            peer.ws.ping();
+          } catch {}
+          continue;
+        }
         try {
           peer.ws.terminate();
         } catch {}
