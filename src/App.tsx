@@ -30,7 +30,6 @@ import {
 import { formatBytes, formatEta, formatSpeed, generateThumbnailFromFile, playChime } from './lib/format';
 import { recompressDataUrlToJpeg } from './lib/image';
 import { compressVideoSmart, isVideoFile } from './lib/videoCompress';
-import { getNexaTcp, isNativeAndroid } from './lib/nativeAndroid';
 import { WebRtcTransferManager } from './lib/webrtc';
 import { Avatar } from './components/Avatar';
 import { ProfileEditorModal } from './components/ProfileEditorModal';
@@ -113,8 +112,6 @@ const checkIsIosSafari = (): boolean => {
 
 export const App: React.FC = () => {
   const isElectron = Boolean(window.nexaElectron?.isElectron);
-  const isAndroidApp = isNativeAndroid();
-  const hasNativeTcp = isElectron || isAndroidApp;
 
   const [profile, setProfile] = useState<UserProfile>(() => initialProfile || loadProfileSyncFromLocalStorage());
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
@@ -378,9 +375,10 @@ export const App: React.FC = () => {
     });
   }
 
-  // Subscribe to native TCP progress events (Electron desktop & Capacitor Android APK)
+  // Subscribe to Electron native TCP progress events
   useEffect(() => {
-    const handleProg = (p: any) => {
+    if (!window.nexaElectron) return;
+    const unsubProg = window.nexaElectron.onTcpProgress((p) => {
       const mapping = offerToPeerRef.current.get(p.offerId);
       const peerId = mapping?.peerId;
       if (peerId) {
@@ -418,51 +416,22 @@ export const App: React.FC = () => {
           peerId
         });
       }
-    };
-    const handleDone = (info: any) => {
+    });
+    const unsubDone = window.nexaElectron.onTcpComplete((info) => {
       handleTransferComplete({ ...info, mode: 'tcp' });
-    };
-    const handleErr = ({ offerId, error }: any) => {
+    });
+    const unsubErr = window.nexaElectron.onTcpError(({ offerId, error }) => {
       const mapping = offerToPeerRef.current.get(offerId);
       if (mapping?.peerId) {
         updatePeerTransfer(mapping.peerId, { status: 'error', message: error });
       }
       setActiveBanner((b) => (b && b.offerId === offerId ? null : b));
       showToast(`TCP Transfer Error: ${error}`);
-    };
-
-    if (window.nexaElectron) {
-      const unsubProg = window.nexaElectron.onTcpProgress(handleProg);
-      const unsubDone = window.nexaElectron.onTcpComplete(handleDone);
-      const unsubErr = window.nexaElectron.onTcpError(handleErr);
-      return () => {
-        unsubProg();
-        unsubDone();
-        unsubErr();
-      };
-    }
-
-    const nexaTcp = getNexaTcp();
-    if (!nexaTcp) return;
-    const handles: { remove: () => void }[] = [];
-    let cancelled = false;
-    Promise.all([
-      nexaTcp.addListener('tcpProgress', handleProg),
-      nexaTcp.addListener('tcpComplete', handleDone),
-      nexaTcp.addListener('tcpError', handleErr)
-    ])
-      .then((list) => {
-        if (cancelled) {
-          list.forEach((h) => h.remove());
-        } else {
-          handles.push(...list);
-        }
-      })
-      .catch(() => {});
-
+    });
     return () => {
-      cancelled = true;
-      handles.forEach((h) => h.remove());
+      unsubProg();
+      unsubDone();
+      unsubErr();
     };
   }, [handleTransferComplete, showToast, updatePeerTransfer]);
 
@@ -477,29 +446,17 @@ export const App: React.FC = () => {
         meta: offer
       });
 
-      const senderPeer = peersRef.current.find((p) => p.id === offer.senderId);
-      const senderHasTcp = Boolean(
-        offer.senderDeviceType === 'desktop' || (senderPeer?.tcpPort && senderPeer?.localIps?.length)
-      );
-      const nexaTcp = getNexaTcp();
-      const canUseTcp = Boolean((window.nexaElectron || nexaTcp) && senderHasTcp);
+      const canUseTcp = Boolean(window.nexaElectron && offer.senderDeviceType === 'desktop');
       let mode: 'tcp' | 'webrtc' = 'webrtc';
       let tcpHost = '';
       let chosenTcpPort: number | null = null;
 
       if (canUseTcp) {
-        if (window.nexaElectron) {
-          await window.nexaElectron.tcpAuthorizeOffer({
-            offerId: offer.offerId,
-            files: offer.files,
-            totalBytes: offer.totalSize
-          });
-        } else if (nexaTcp) {
-          await nexaTcp.authorizeOffer({
-            offerId: offer.offerId,
-            totalBytes: offer.totalSize
-          });
-        }
+        await window.nexaElectron!.tcpAuthorizeOffer({
+          offerId: offer.offerId,
+          files: offer.files,
+          totalBytes: offer.totalSize
+        });
         mode = 'tcp';
         tcpHost = localIps[0] || '';
         chosenTcpPort = tcpPort;
@@ -599,32 +556,20 @@ export const App: React.FC = () => {
           setLocalIps(nextLocalIps);
           setTcpPort(nextTcpPort);
         } catch {}
-      } else {
-        const nexaTcp = getNexaTcp();
-        if (nexaTcp) {
-          try {
-            const sys = await nexaTcp.getLocalInfo();
-            setDownloadDir(sys.downloadDir || 'Downloads/NexaDrop');
-            nextLocalIps = sys.localIps || [];
-            nextTcpPort = sys.tcpPort || 55443;
-            setLocalIps(nextLocalIps);
-            setTcpPort(nextTcpPort);
-          } catch {}
-        }
       }
 
-      if (changed || (hasNativeTcp && nextLocalIps.length > 0)) {
+      if (changed || (isElectron && nextLocalIps.length > 0)) {
         sendWs({
           type: 'peer:update',
           profile: {
             ...loaded,
-            tcpPort: hasNativeTcp ? nextTcpPort : null,
-            localIps: hasNativeTcp ? nextLocalIps : []
+            tcpPort: isElectron ? nextTcpPort : null,
+            localIps: isElectron ? nextLocalIps : []
           }
         });
       }
     })();
-  }, [hasNativeTcp, isElectron, sendWs]);
+  }, [isElectron, sendWs]);
 
   // PWA install prompt & installed state listeners
   useEffect(() => {
@@ -669,8 +614,8 @@ export const App: React.FC = () => {
       const merged = {
         ...savedProfile,
         ...profileRef.current,
-        tcpPort: hasNativeTcp ? tcpPortRef.current : null,
-        localIps: hasNativeTcp ? localIpsRef.current : []
+        tcpPort: isElectron ? tcpPortRef.current : null,
+        localIps: isElectron ? localIpsRef.current : []
       };
       const isPhotoOversized = Boolean(merged.photo && merged.photo.length > 25000);
       const safeInfo = {
@@ -800,36 +745,28 @@ export const App: React.FC = () => {
               direction: 'send'
             });
 
-            if (msg.mode === 'tcp' && pending.electronFiles?.length && (window.nexaElectron || getNexaTcp())) {
-              const targetPeer = peersRef.current.find((p) => p.id === pending.targetId);
-              const host = msg.tcpHost || targetPeer?.localIps?.[0] || targetPeer?.remoteIp || '127.0.0.1';
-              const port = msg.tcpPort || targetPeer?.tcpPort || 55443;
+            if (msg.mode === 'tcp' && window.nexaElectron && pending.electronFiles?.length) {
+              const host = msg.tcpHost || peersRef.current.find((p) => p.id === pending.targetId)?.remoteIp || '127.0.0.1';
+              const port = msg.tcpPort || 55443;
               updatePeerTransfer(pending.targetId, {
                 offerId: msg.offerId,
                 status: 'sending',
                 percent: 0,
                 mode: 'tcp'
               });
-              const nexaTcp = getNexaTcp();
-              const sendPromise = window.nexaElectron
-                ? window.nexaElectron.tcpSendFiles({
-                    offerId: msg.offerId,
-                    host,
-                    port,
-                    files: pending.electronFiles
-                  })
-                : nexaTcp!.sendFiles({
-                    offerId: msg.offerId,
-                    host,
-                    port,
-                    files: pending.electronFiles
+              window.nexaElectron
+                .tcpSendFiles({
+                  offerId: msg.offerId,
+                  host,
+                  port,
+                  files: pending.electronFiles
+                })
+                .catch((err) => {
+                  updatePeerTransfer(pending.targetId, {
+                    status: 'error',
+                    message: err?.message || 'TCP send failed'
                   });
-              sendPromise.catch((err) => {
-                updatePeerTransfer(pending.targetId, {
-                  status: 'error',
-                  message: err?.message || 'TCP send failed'
                 });
-              });
             } else if (pending.webFiles?.length) {
               updatePeerTransfer(pending.targetId, {
                 offerId: msg.offerId,
@@ -873,7 +810,6 @@ export const App: React.FC = () => {
           case 'transfer:cancel': {
             webrtcRef.current?.cancel(msg.offerId);
             window.nexaElectron?.tcpRevokeOffer(msg.offerId).catch(() => {});
-            getNexaTcp()?.revokeOffer({ offerId: msg.offerId }).catch(() => {});
             setActiveBanner((b) => (b && b.offerId === msg.offerId ? null : b));
             setIncomingOffer((cur) => (cur && cur.offerId === msg.offerId ? null : cur));
             if (msg.fromId) {
@@ -1204,24 +1140,12 @@ export const App: React.FC = () => {
       Notification.requestPermission().catch(() => {});
     }
 
-    const peerSupportsTcp = Boolean(peer.deviceType === 'desktop' || (peer.tcpPort && peer.localIps?.length));
-    if (window.nexaElectron && peerSupportsTcp) {
+    if (window.nexaElectron && peer.deviceType === 'desktop') {
       const picked = await window.nexaElectron.pickFiles();
       if (picked.length > 0) {
         await sendOfferToPeer(peer.id, { electronFiles: picked });
       }
       return;
-    }
-
-    const nexaTcp = getNexaTcp();
-    if (nexaTcp && peerSupportsTcp) {
-      try {
-        const picked = await nexaTcp.pickFiles();
-        if (picked?.files?.length > 0) {
-          await sendOfferToPeer(peer.id, { electronFiles: picked.files });
-        }
-        return;
-      } catch {}
     }
 
     filePickerTargetRef.current = peer.id;
@@ -1232,7 +1156,6 @@ export const App: React.FC = () => {
     if (!activeBanner) return;
     webrtcRef.current?.cancel(activeBanner.offerId);
     window.nexaElectron?.tcpRevokeOffer(activeBanner.offerId).catch(() => {});
-    getNexaTcp()?.revokeOffer({ offerId: activeBanner.offerId }).catch(() => {});
     sendWs({ type: 'transfer:cancel', offerId: activeBanner.offerId, targetId: activeBanner.peerId });
     updatePeerTransfer(activeBanner.peerId, { status: 'cancelled', percent: 0 });
     setActiveBanner(null);

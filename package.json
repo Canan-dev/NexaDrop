@@ -17,8 +17,6 @@
     "icons": "node scripts/generate-icons.mjs"
   },
   "dependencies": {
-    "@capacitor/android": "^9.2.1",
-    "@capacitor/core": "^9.2.1",
     "express": "^5.1.0",
     "lucide-react": "^0.475.0",
     "qrcode": "^1.5.4",
@@ -27,7 +25,6 @@
     "ws": "^8.18.0"
   },
   "devDependencies": {
-    "@capacitor/cli": "^9.2.1",
     "@types/express": "^5.0.0",
     "@types/node": "^22.10.0",
     "@types/qrcode": "^1.5.5",
